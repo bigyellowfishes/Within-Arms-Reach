@@ -2,9 +2,10 @@ import { engine, Transform } from '@dcl/sdk/ecs'
 import { Vector3 } from '@dcl/sdk/math'
 import { movePlayerTo } from '~system/RestrictedActions'
 import { CENTER, FLOOR_TOP } from './floor'
-import { levelY, RING_LEVEL, RING_LEVELS, R_DECK, R_BACK } from './modules'
+import { levelY, RING_LEVEL, RING_LEVELS, R_DECK, R_BACK, R_WALL } from './modules'
 import { isCarryingMe } from './boss'
 import { CLIMB } from './config'
+import { playSound } from './sound'
 
 // ============================================================================================
 // Checkpoints. Players spawn on the lowest ring catwalk. Standing on a higher checkpoint ring
@@ -17,7 +18,7 @@ import { CLIMB } from './config'
 const CHECKPOINTS = CLIMB.checkpointLevels.filter((l) => RING_LEVELS.indexOf(l) >= 0).sort((a, b) => a - b)
 const FALL_LIMIT = FLOOR_TOP - 1.5 // below the portal surface = fallen in
 const RING_R = (R_DECK + R_BACK) / 2 // middle of a ring catwalk
-export const SPAWN_ANGLE = Math.PI // the gate on the -X side of the arena, where players first arrive
+export const SPAWN_ANGLE = 0 // the starting lab's blast door, on the +X side of the arena
 export const SPAWN_POINT = Vector3.create(
   CENTER + RING_R * Math.cos(SPAWN_ANGLE),
   levelY(RING_LEVEL) + 0.3,
@@ -45,7 +46,7 @@ export function resetCheckpoint() {
 /** Is this position standing on the ring catwalk at `level`? */
 function onRing(p: Vector3, level: number): boolean {
   const r = Math.hypot(p.x - CENTER, p.z - CENTER)
-  if (r < R_DECK - 0.5 || r > R_BACK + 0.5) return false // stairs, ladders and lifts sit in front of the ring
+  if (r < R_DECK - 0.5 || r > R_WALL + 0.1) return false // stairs, ladders and lifts sit in front of the ring
   const dy = p.y - levelY(level)
   return dy > -0.5 && dy < 1.8
 }
@@ -67,6 +68,7 @@ function respawnSystem() {
 
   if (respawning || p.y > FALL_LIMIT) return
   respawning = true
+  playSound('portal')
   // come back on the saved ring, at the same point round the wall
   const angle = Math.atan2(p.z - CENTER, p.x - CENTER)
   const y = levelY(checkpoint)

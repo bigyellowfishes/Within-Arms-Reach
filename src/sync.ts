@@ -10,7 +10,7 @@ import { isStateSyncronized } from '@dcl/sdk/network'
 // ============================================================================================
 
 /** Fixed ids for synced entities: every player's scene must use the same ones. */
-export const SyncIds = { Boss: 1, Wall: 2, Clock: 3 }
+export const SyncIds = { Boss: 1, Wall: 2, Clock: 3, Health: 4, Round: 5 }
 
 let waited = 0
 engine.addSystem((dt) => {

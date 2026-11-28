@@ -1,0 +1,78 @@
+import { engine, Entity, Transform, GltfContainer, ColliderLayer, LightSource } from '@dcl/sdk/ecs'
+import { Vector3, Color3 } from '@dcl/sdk/math'
+import { CENTER } from './floor'
+import { START } from './config'
+
+// The starting lab: a room behind the blast door on the +X side of the arena, where players
+// arrive. The door's two leaves slide apart into the wall and let them out on to the catwalk.
+// The room and the leaves are modelled by blender/lab_room.py; blender/start_room.py opens the
+// doorway in the wall model. The two extra parcels the room stands on (8,3 and 8,4) are listed
+// in scene.json.
+const MODELS = 'assets/models/start/'
+const LEAF_TRAVEL = 6.1 // metres each leaf slides to clear the doorway
+
+let leaves: { entity: Entity; side: number }[] = []
+let open = 0 // 0 shut .. 1 fully open
+let target = 0
+let waited = 0
+
+function model(file: string) {
+  const e = engine.addEntity()
+  Transform.create(e, { position: Vector3.create(CENTER, 0, CENTER) })
+  GltfContainer.create(e, {
+    src: MODELS + file,
+    visibleMeshesCollisionMask: ColliderLayer.CL_NONE,
+    invisibleMeshesCollisionMask: ColliderLayer.CL_PHYSICS | ColliderLayer.CL_POINTER
+  })
+  return e
+}
+
+/** Open the blast door (the start of a round). */
+export function openStartDoor() {
+  target = 1
+}
+/** Shut it again (between rounds). */
+export function closeStartDoor() {
+  target = 0
+}
+
+function doorSystem(dt: number) {
+  // until there is a round to wait for, the door opens by itself shortly after the player arrives
+  if (START.openAfter >= 0 && target === 0 && waited < START.openAfter) {
+    waited += dt
+    if (waited >= START.openAfter) openStartDoor()
+  }
+  if (open === target) return
+  const step = dt / START.openTime
+  open = target > open ? Math.min(target, open + step) : Math.max(target, open - step)
+  const eased = open * open * (3 - 2 * open)
+  for (const leaf of leaves) {
+    Transform.getMutable(leaf.entity).position = Vector3.create(CENTER, 0, CENTER + leaf.side * LEAF_TRAVEL * eased)
+  }
+}
+
+// The room is closed in, so daylight does not reach it: two lamps under the ceiling light it.
+// (Metres from the arena centre: the room runs from 63.45 to 79.45 along x, its ceiling is at 31.6.)
+const LAMPS = [Vector3.create(67.5, 30.6, 0), Vector3.create(75.5, 30.6, 0)]
+
+export function buildStartRoom() {
+  model('lab_room.gltf')
+  if (START.lightIntensity > 0) {
+    for (const at of LAMPS) {
+      const lamp = engine.addEntity()
+      Transform.create(lamp, { position: Vector3.create(CENTER + at.x, at.y, CENTER + at.z) })
+      LightSource.create(lamp, {
+        color: Color3.create(1, 0.96, 0.9),
+        intensity: START.lightIntensity,
+        range: START.lightRange,
+        shadow: false,
+        type: LightSource.Type.Point({})
+      })
+    }
+  }
+  leaves = [
+    { entity: model('door_leaf_a.gltf'), side: 1 },
+    { entity: model('door_leaf_b.gltf'), side: -1 }
+  ]
+  engine.addSystem(doorSystem)
+}

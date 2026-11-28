@@ -1,0 +1,835 @@
+import {
+  engine, Entity, Transform, GltfContainer, ColliderLayer, AvatarAttach, AvatarAnchorPointType, InputAction,
+  PointerEventType, inputSystem, pointerEventsSystem, raycastSystem, RaycastQueryType, MeshRenderer, MeshCollider, Material,
+  MaterialTransparencyMode, PlayerIdentityData, CameraModeArea, CameraMode, CameraType, Animator, Tween, TweenSequence,
+  TweenLoop, EasingFunction, Billboard, BillboardMode, MainCamera, VirtualCamera, PrimaryPointerInfo
+} from '@dcl/sdk/ecs'
+import { Vector3, Quaternion, Color3, Color4 } from '@dcl/sdk/math'
+import { MessageBus } from '@dcl/sdk/message-bus'
+import { isMobile } from '@dcl/sdk/platform'
+import { movePlayerTo } from '~system/RestrictedActions'
+import { CENTER } from './floor'
+import { levelY, isRing, R_WALL } from './modules'
+import { bossZone, damageBoss, zoneDamage, isBossDown, HitZone } from './boss'
+import { isLeader, myId, scenePlayers } from './sync'
+import { WEAPONS, WEAPON_PICKUPS, WEAPON_HANDLING, WeaponKind, WeaponSpec } from './config'
+import { playSound, loopSound, varied, SoundName } from './sound'
+
+// ============================================================================================
+// Weapons. Nobody starts with one: the five guns float over the ring catwalks as pickups
+// (WEAPON_PICKUPS in config.ts), turning slowly in a glow of their own colour. Walk up to one and
+// press E to take it; you carry one at a time, and taking another swaps it. A pickup is gone (for
+// you) while you carry its gun; everyone else still sees it, so any number of players can arm.
+//
+//   pulse pistol   one accurate bolt per click
+//   auto rifle     fires while the button is held; runs hot
+//   scatter gun    eight bolts in a cone; strong up close, useless far away
+//   launcher       one slow, heavy charge per click
+//   beam cutter    a steady beam that does more the longer it stays on the arm
+//
+// Shooting mode. A gun is carried raised or lowered, and F switches between the two. Raised is
+// shooting mode: the camera is held in first person (the third person camera cannot aim: it keeps
+// the avatar in the middle of the view and tilts up only so far, and the arm is mostly overhead),
+// the gun is drawn in front of the camera, and the left mouse button fires. Lowered, the camera
+// is the player's own again (for climbing), the gun is back in the avatar's hand and does not fire.
+//
+// Aiming. In shooting mode, holding Shift brings the gun up to the middle of the screen, its
+// sights just under the crosshair, and shots stray less. (The right mouse button would be the
+// usual key, but the engine keeps it for locking the mouse and never tells a scene about it.)
+// Phones have no Shift, so they get an AIM button on screen: tap to aim, tap again to stop.
+//
+// The scope. Guns with a scope (the rifle, the launcher) go further: a moment after the gun comes
+// up, the view becomes the scope's. The gun is hidden, the HUD draws the eyepiece and reticle,
+// and the view is magnified. A scene cannot zoom the player's own camera, so the magnified view
+// is a camera of the scene's own (a VirtualCamera with a narrow field of view) that this code
+// turns from the mouse's movement, and on leaving the scope the player's camera is turned to
+// where the scope was pointing. WEAPON_HANDLING.scopeZoom switches the magnifying off, leaving
+// just the eyepiece over the ordinary view; phones always get that version.
+//
+// Animations. Each gun model carries three clips, made by blender/guns.py: `idle` (at rest),
+// `fire` (recoil, muzzle flash and its moving part; it loops for the rifle and the beam cutter)
+// and `raise` (swinging up into view). They are played on the gun in front of this player's
+// camera and on the guns in other players' hands.
+//
+// A shot is a ray from the middle of the screen. It hits the arm's visible meshes, and what it
+// struck (the arm, the hand, or one of the hand's glowing cores) decides how much damage gets
+// through (BOSS in config.ts). Each player's own scene works out their hits and sends the damage
+// to the leader's scene, which keeps the arm's health (boss.ts).
+// ============================================================================================
+
+const KINDS: WeaponKind[] = ['pistol', 'rifle', 'scatter', 'launcher', 'beam']
+const bus = new MessageBus()
+
+// ------------------------------------------------------------------ gun models and their animations
+type Clip = 'idle' | 'fire' | 'raise'
+/** One animated gun: the one in front of this player's camera, or one in somebody's hand. */
+type Anim = { entity: Entity; clip: Clip; until: number; plays: number }
+const anims: Anim[] = []
+let clock = 0
+
+const loops = (kind: WeaponKind) => WEAPONS[kind].mode === 'auto' || WEAPONS[kind].mode === 'beam'
+
+/** A new entity showing a gun, ready to animate. (A new one per gun, so a model never changes under a running animation.) */
+function gunModel(kind: WeaponKind, at: Parameters<typeof Transform.create>[1]): Anim {
+  const entity = engine.addEntity()
+  Transform.create(entity, at)
+  GltfContainer.create(entity, { src: WEAPONS[kind].model, visibleMeshesCollisionMask: ColliderLayer.CL_NONE, invisibleMeshesCollisionMask: ColliderLayer.CL_NONE })
+  Animator.create(entity, {
+    states: [
+      { clip: 'idle', playing: true, loop: true },
+      { clip: 'fire', playing: false, loop: loops(kind) },
+      { clip: 'raise', playing: false, loop: false }
+    ]
+  })
+  const anim: Anim = { entity, clip: 'idle', until: 0, plays: 0 }
+  anims.push(anim)
+  return anim
+}
+
+function dropModel(anim: Anim) {
+  const i = anims.indexOf(anim)
+  if (i >= 0) anims.splice(i, 1)
+  engine.removeEntity(anim.entity)
+}
+
+/** Start a clip from its beginning, and go back to idle `hold` seconds later unless told otherwise. */
+function play(anim: Anim, clip: Clip, hold: number) {
+  const animator = Animator.getMutableOrNull(anim.entity)
+  if (!animator) return
+  anim.plays++
+  for (const state of animator.states) {
+    state.playing = state.clip === clip
+    state.shouldReset = true
+    state.speed = 1 + (anim.plays % 2) * 0.001 // never the same message twice, so a repeat shot is never taken for no change
+  }
+  anim.clip = clip
+  anim.until = clock + hold
+}
+
+/** A shot was fired: play the gun's fire clip. A looping one just keeps going for `hold` more seconds. */
+function animateShot(anim: Anim, kind: WeaponKind, hold: number) {
+  if (loops(kind)) {
+    if (anim.clip === 'fire') anim.until = clock + hold
+    else play(anim, 'fire', hold)
+  } else play(anim, 'fire', WEAPONS[kind].clip + 0.05)
+}
+
+function animSystem(dt: number) {
+  clock += dt
+  for (const anim of anims) if (anim.clip !== 'idle' && clock >= anim.until) play(anim, 'idle', 0)
+}
+
+// ------------------------------------------------------------------ pickups
+type Pickup = { root: Entity; kind: WeaponKind }
+let takenFrom: Pickup | undefined // where this player's gun came from: that pickup is gone while they carry it
+
+const GLOW_TEX = Material.Texture.Common({ src: 'assets/textures/pickup_glow.png' })
+const RING_TEX = Material.Texture.Common({ src: 'assets/textures/pickup_ring.png' })
+const SHAFT_TEX = Material.Texture.Common({ src: 'assets/textures/pickup_shaft.png' })
+
+/** Glowing, see-through material whose shape comes from a soft white texture (as the searchlight's). */
+function softGlow(c: [number, number, number], strength: number, alpha: number, tex: typeof GLOW_TEX) {
+  return {
+    texture: tex,
+    emissiveTexture: tex,
+    albedoColor: Color4.create(c[0], c[1], c[2], alpha),
+    emissiveColor: Color3.create(c[0], c[1], c[2]),
+    emissiveIntensity: strength,
+    metallic: 0,
+    roughness: 1,
+    castShadows: false,
+    transparencyMode: MaterialTransparencyMode.MTM_ALPHA_BLEND
+  }
+}
+
+function buildPickups() {
+  const h = WEAPON_HANDLING
+  const r = R_WALL - h.pickupFromWall
+  for (const row of WEAPON_PICKUPS) {
+    if (!isRing(row.level)) continue // the ring it floated over is not in this layout
+    const spec = WEAPONS[row.kind]
+    for (const deg of row.angles) {
+      const a = (deg * Math.PI) / 180
+      const root = engine.addEntity()
+      Transform.create(root, { position: Vector3.create(CENTER + r * Math.cos(a), levelY(row.level), CENTER + r * Math.sin(a)) })
+      const pickup: Pickup = { root, kind: row.kind }
+      // The gun hangs in the air, rising and falling and turning slowly. Both movements are
+      // tweens, which the engine runs itself, so they stay smooth however busy the scene is.
+      const bob = engine.addEntity()
+      Transform.create(bob, { parent: root, position: Vector3.create(0, h.floatHeight, 0) })
+      Tween.setMove(bob, Vector3.create(0, h.floatHeight - h.bob, 0), Vector3.create(0, h.floatHeight + h.bob, 0), h.bobTime * 1000, EasingFunction.EF_EASESINE)
+      TweenSequence.create(bob, { sequence: [], loop: TweenLoop.TL_YOYO })
+      const spin = engine.addEntity()
+      Transform.create(spin, { parent: bob, rotation: Quaternion.fromEulerDegrees(0, deg * 3, 0) })
+      Tween.setRotateContinuous(spin, Quaternion.fromEulerDegrees(0, 1, 0), h.spin)
+      // the gun itself, muzzle a little up, turning about its own middle
+      const tilt = Quaternion.fromEulerDegrees(-h.tilt, 0, 0)
+      const gun = engine.addEntity()
+      Transform.create(gun, { parent: spin, position: Vector3.rotate(Vector3.create(0, -spec.middle[0], -spec.middle[1]), tilt), rotation: tilt })
+      GltfContainer.create(gun, { src: spec.model, visibleMeshesCollisionMask: ColliderLayer.CL_NONE, invisibleMeshesCollisionMask: ColliderLayer.CL_NONE })
+      // its glow, in the gun's colour: a soft ball of light round it, a column rising from the deck, a ring on the deck
+      const halo = engine.addEntity()
+      Transform.create(halo, { parent: bob, scale: Vector3.create(h.glowSize, h.glowSize, 1) })
+      MeshRenderer.setPlane(halo)
+      Billboard.create(halo, { billboardMode: BillboardMode.BM_ALL })
+      Material.setPbrMaterial(halo, softGlow(spec.color, 2.5, 0.6, GLOW_TEX))
+      const shaft = engine.addEntity()
+      Transform.create(shaft, { parent: root, position: Vector3.create(0, h.shaftHeight / 2, 0), scale: Vector3.create(h.shaftWidth, h.shaftHeight, 1) })
+      MeshRenderer.setPlane(shaft)
+      Billboard.create(shaft, { billboardMode: BillboardMode.BM_Y })
+      Material.setPbrMaterial(shaft, softGlow(spec.color, 2, 0.5, SHAFT_TEX))
+      const ring = engine.addEntity()
+      Transform.create(ring, { parent: root, position: Vector3.create(0, 0.04, 0), rotation: Quaternion.fromEulerDegrees(90, 0, 0), scale: Vector3.create(h.ringSize, h.ringSize, 1) })
+      MeshRenderer.setPlane(ring)
+      Material.setPbrMaterial(ring, softGlow(spec.color, 3, 0.9, RING_TEX))
+      // what E is pressed on: an unseen box round the floating gun
+      const grab = engine.addEntity()
+      Transform.create(grab, { parent: root, position: Vector3.create(0, h.floatHeight, 0), scale: Vector3.create(1.1, 1.0, 1.1) })
+      MeshCollider.setBox(grab, ColliderLayer.CL_POINTER)
+      pointerEventsSystem.onPointerDown(
+        { entity: grab, opts: { button: InputAction.IA_PRIMARY, hoverText: `Take the ${spec.name}`, maxDistance: h.takeDistance } },
+        () => take(pickup)
+      )
+    }
+  }
+}
+
+function showPickup(p: Pickup, on: boolean) {
+  Transform.getMutable(p.root).scale = on ? Vector3.One() : Vector3.Zero() // at no size it cannot be seen or pressed
+}
+
+function take(p: Pickup) {
+  if (takenFrom && takenFrom !== p) showPickup(takenFrom, true) // the gun being swapped away goes back where it came from
+  takenFrom = p
+  showPickup(p, false)
+  playSound('pickup')
+  equip(p.kind)
+}
+
+// ------------------------------------------------------------------ carrying a gun
+/** A gun in an avatar's right hand. */
+type Carried = { kind: WeaponKind; holder: Entity; anim: Anim }
+
+function handModel(kind: WeaponKind, holder: Entity) {
+  const [x, y, z] = WEAPON_HANDLING.holdOffset
+  const [rx, ry, rz] = WEAPON_HANDLING.holdTurn
+  return gunModel(kind, { parent: holder, position: Vector3.create(x, y, z), rotation: Quaternion.fromEulerDegrees(rx, ry, rz) })
+}
+
+function attachGun(kind: WeaponKind, avatarId?: string): Carried {
+  const holder = engine.addEntity()
+  AvatarAttach.create(holder, { anchorPointId: AvatarAnchorPointType.AAPT_RIGHT_HAND, ...(avatarId ? { avatarId } : {}) })
+  return { kind, holder, anim: handModel(kind, holder) }
+}
+
+function swapGun(c: Carried, kind: WeaponKind) {
+  dropModel(c.anim)
+  c.kind = kind
+  c.anim = handModel(kind, c.holder)
+}
+
+let mine: Carried | undefined
+let view: Anim | undefined // this player's gun again, drawn in front of the camera in shooting mode
+let heat = 0
+let locked = false // overheated: no firing until it has cooled
+let wait = 0 // seconds until the next shot is allowed
+let onTarget = 0 // beam: seconds it has stayed on the arm
+let announceIn = 0
+
+/** The gun this player is carrying, if any. */
+export function heldWeapon(): WeaponKind | undefined {
+  return mine?.kind
+}
+
+function equip(kind: WeaponKind) {
+  setScoped(false, false)
+  if (mine) swapGun(mine, kind)
+  else mine = attachGun(kind)
+  if (view) dropModel(view)
+  const [x, y, z] = WEAPONS[kind].view
+  view = gunModel(kind, { parent: engine.CameraEntity, position: Vector3.create(x, y, z) })
+  heat = 0
+  locked = false
+  onTarget = 0
+  announceIn = 0
+  setRaised(true)
+}
+
+/** Back to unarmed, for a new round: the gun goes, its pickup returns, the camera is the player's own again. */
+export function dropWeapon() {
+  if (!mine) return
+  setRaised(false)
+  dropModel(mine.anim)
+  engine.removeEntity(mine.holder)
+  mine = undefined
+  if (view) dropModel(view)
+  view = undefined
+  if (takenFrom) showPickup(takenFrom, true)
+  takenFrom = undefined
+  heat = 0
+  locked = false
+  const id = myId()
+  if (id) bus.emit('bf-gun', { id, k: -1 }) // tell the others this hand is empty now
+}
+
+// ------------------------------------------------------------------ shooting mode (raised) or lowered
+let raised = false
+let aimArea: Entity | undefined // while it carries a CameraModeArea, the camera is held in first person
+let holding = false
+let checkIn = 0
+
+function setRaised(on: boolean) {
+  setScoped(false, false)
+  const was = raised
+  raised = on
+  onTarget = 0
+  holdCamera(on && WEAPON_HANDLING.aimInFirstPerson)
+  aiming = false
+  aimLatch = false
+  if (!mine || !view) return
+  // raised: the gun in front of the camera shows and the one in the hand hides; lowered: the other way round
+  const [x, y, z] = WEAPONS[mine.kind].view
+  Tween.deleteFrom(view.entity)
+  const t = Transform.getMutable(view.entity)
+  t.position = Vector3.create(x, y, z) // from the hip, whatever it was doing
+  t.scale = on ? Vector3.One() : Vector3.Zero()
+  Transform.getMutable(mine.anim.entity).scale = on ? Vector3.Zero() : Vector3.One()
+  if (on) {
+    play(view, 'raise', 0.32)
+    playSound('raise')
+    wait = Math.max(wait, 0.3) // no shot until it is up
+  } else {
+    play(view, 'idle', 0)
+    if (was) playSound('lower')
+  }
+}
+
+// ------------------------------------------------------------------ aiming down the sights
+let aiming = false
+let aimLatch = false // the on-screen AIM button: tapped on, tapped off
+
+/** The on-screen AIM button was tapped (phones have no Shift to hold). */
+export function toggleAim() {
+  if (!mine || !raised) return
+  aimLatch = !aimLatch
+  wait = Math.max(wait, 0.15) // the tap itself is not a shot
+}
+
+function setAiming(on: boolean) {
+  if (on === aiming) return
+  aiming = on
+  if (!mine || !view) return
+  const spec = WEAPONS[mine.kind]
+  const [a, b] = on ? [spec.view, spec.aim] : [spec.aim, spec.view]
+  // a tween, so the engine slides the gun across smoothly
+  Tween.setMove(view.entity, Vector3.create(a[0], a[1], a[2]), Vector3.create(b[0], b[1], b[2]), WEAPON_HANDLING.aimTime * 1000, EasingFunction.EF_EASEOUTQUAD)
+}
+
+// ------------------------------------------------------------------ the scope
+/** Looking through a scope: which way it points (degrees; pitch is positive downward), the jolt of the last shot, where the eye is from the player's position, and whether the view is magnified. */
+type Scope = { yaw: number; pitch: number; kick: number; eye: Vector3; zoom: boolean }
+let scoped: Scope | undefined
+let aimFor = 0 // seconds the gun has been held up
+let climb = 0 // how fast the player is rising or falling (metres a second)
+let lastY: number | undefined
+const scopeCams = new Map<WeaponKind, Entity>()
+
+/** The scene's own camera for a scoped gun: its field of view is the scope's. */
+function scopeCam(kind: WeaponKind): Entity {
+  let cam = scopeCams.get(kind)
+  if (cam === undefined) {
+    cam = engine.addEntity()
+    Transform.create(cam, { position: Vector3.create(CENTER, 60, CENTER) })
+    VirtualCamera.create(cam, { defaultTransition: { transitionMode: VirtualCamera.Transition.Time(0) }, fov: WEAPONS[kind].scope?.fov ?? 30 })
+    scopeCams.set(kind, cam)
+  }
+  return cam
+}
+
+function scopeTurn(s: Scope) {
+  return Quaternion.fromEulerDegrees(s.pitch - s.kick, s.yaw, 0)
+}
+
+/** Where the scope's camera is: a little in front of the player's eye, so their own head is never in the picture. */
+function scopePlace(s: Scope) {
+  const me = Transform.getOrNull(engine.PlayerEntity)
+  const rotation = scopeTurn(s)
+  const forward = Vector3.rotate(Vector3.Forward(), rotation)
+  const eye = Vector3.add(me ? me.position : Vector3.Zero(), s.eye)
+  return { eye, rotation, forward, position: Vector3.add(eye, Vector3.scale(forward, 0.3)) }
+}
+
+function setScoped(on: boolean, lookWhereItPointed = true) {
+  if (on === (scoped !== undefined)) return
+  if (!mine || !view) {
+    scoped = undefined
+    return
+  }
+  const spec = WEAPONS[mine.kind]
+  const me = Transform.getOrNull(engine.PlayerEntity)
+  if (on) {
+    const cam = Transform.getOrNull(engine.CameraEntity)
+    if (!spec.scope || !cam || !me) return
+    // it starts out pointing wherever the player was looking
+    const f = Vector3.normalize(Vector3.rotate(Vector3.Forward(), cam.rotation))
+    const zoom = WEAPON_HANDLING.scopeZoom && !isMobile()
+    scoped = {
+      yaw: (Math.atan2(f.x, f.z) * 180) / Math.PI,
+      pitch: (-Math.asin(Math.max(-1, Math.min(1, f.y))) * 180) / Math.PI,
+      kick: 0,
+      eye: Vector3.subtract(cam.position, me.position),
+      zoom
+    }
+    Transform.getMutable(view.entity).scale = Vector3.Zero() // the eye is at the scope: no gun in the picture
+    playSound('scope')
+    if (zoom) {
+      const at = scopePlace(scoped)
+      Transform.createOrReplace(scopeCam(mine.kind), { position: at.position, rotation: at.rotation })
+      MainCamera.createOrReplace(engine.CameraEntity, { virtualCameraEntity: scopeCam(mine.kind) })
+    }
+    return
+  }
+  const was = scoped!
+  scoped = undefined
+  const [x, y, z] = aiming ? spec.aim : spec.view
+  const t = Transform.getMutable(view.entity)
+  t.position = Vector3.create(x, y, z)
+  t.scale = raised ? Vector3.One() : Vector3.Zero()
+  if (!was.zoom) return
+  MainCamera.createOrReplace(engine.CameraEntity, { virtualCameraEntity: undefined })
+  // The player's own camera has not moved while the scope was up: turn it to where the scope
+  // ended. The only way a scene can do that is to "move" the player to where they already are,
+  // so it is skipped while they are rising or falling (a lift, a jump), where that would jolt.
+  if (lookWhereItPointed && me && WEAPON_HANDLING.scopeTurnsCamera && Math.abs(climb) < 0.3) {
+    const at = scopePlace({ ...was, kick: 0 })
+    movePlayerTo({ newRelativePosition: Vector3.create(me.position.x, me.position.y, me.position.z), cameraTarget: Vector3.add(at.eye, Vector3.scale(at.forward, 100)) }).catch(() => {})
+  }
+}
+
+/** Every frame in a magnified scope: turn it by however far the mouse has moved, and keep it at the player's eye. */
+function driveScope(s: Scope, spec: WeaponSpec, dt: number) {
+  const moved = PrimaryPointerInfo.getOrNull(engine.RootEntity)?.screenDelta
+  const perCount = (WEAPON_HANDLING.scopeSens * (spec.scope?.fov ?? 60)) / 60 // slower the more it magnifies
+  if (moved) {
+    s.yaw += moved.x * perCount
+    s.pitch = Math.max(-85, Math.min(85, s.pitch + moved.y * perCount))
+  }
+  s.kick *= Math.max(0, 1 - 9 * dt) // the jolt of a shot settles
+  const at = scopePlace(s)
+  Transform.createOrReplace(scopeCam(mine!.kind), { position: at.position, rotation: at.rotation })
+}
+
+function holdCamera(on: boolean) {
+  if (on === holding) return
+  holding = on
+  if (aimArea === undefined) {
+    // one box round the whole scene, so nothing the arm does to a player can carry them out of it
+    aimArea = engine.addEntity()
+    Transform.create(aimArea, { position: Vector3.create(CENTER, 100, CENTER) })
+  }
+  if (on) CameraModeArea.createOrReplace(aimArea, { area: Vector3.create(600, 600, 600), mode: CameraType.CT_FIRST_PERSON })
+  else CameraModeArea.deleteFrom(aimArea)
+  checkIn = 1.5
+}
+
+// The engine only switches the camera when it notices the player inside the box. If a raised gun
+// has not got first person after a moment, take the box away and put it back.
+function cameraSystem(dt: number) {
+  if (!raised || !WEAPON_HANDLING.aimInFirstPerson) return
+  if (scoped?.zoom) {
+    checkIn = 1.5 // the scope's camera has the view: that is not the engine missing the box
+    return
+  }
+  checkIn -= dt
+  if (checkIn > 0) return
+  const mode = CameraMode.getOrNull(engine.CameraEntity)?.mode
+  if (holding && (mode === undefined || mode === CameraType.CT_FIRST_PERSON)) {
+    checkIn = 1.5
+    return
+  }
+  holdCamera(!holding)
+  if (!holding) checkIn = 0.15
+}
+
+// other players' guns, so everyone sees who is carrying what
+const theirs = new Map<string, Carried>()
+
+function showTheirGun(id: string, kind: WeaponKind) {
+  if (!id || id === myId() || KINDS.indexOf(kind) < 0) return
+  const have = theirs.get(id)
+  if (have) {
+    if (have.kind !== kind) swapGun(have, kind)
+    return
+  }
+  // attach by the address exactly as the engine knows it
+  for (const [, who] of engine.getEntitiesWith(PlayerIdentityData)) {
+    if (who.address && who.address.toLowerCase() === id) {
+      theirs.set(id, attachGun(kind, who.address))
+      return
+    }
+  }
+}
+
+function hideTheirGun(id: string) {
+  const c = theirs.get(id)
+  if (!c) return
+  dropModel(c.anim)
+  engine.removeEntity(c.holder)
+  theirs.delete(id)
+}
+
+function forgetLeavers() {
+  const here = new Set(scenePlayers().map((p) => p.id))
+  for (const [id, c] of theirs) {
+    if (here.has(id)) continue
+    dropModel(c.anim)
+    engine.removeEntity(c.holder)
+    theirs.delete(id)
+  }
+}
+
+// ------------------------------------------------------------------ what shots look like
+type Streak = { entity: Entity; life: number }
+const streaks: Streak[] = []
+const spare: Entity[] = []
+
+function glow(c: [number, number, number], strength: number) {
+  return {
+    albedoColor: Color4.create(c[0], c[1], c[2], 1),
+    emissiveColor: Color3.create(c[0], c[1], c[2]),
+    emissiveIntensity: strength,
+    metallic: 0,
+    roughness: 1,
+    castShadows: false
+  }
+}
+
+/** A bright streak from a to b that fades out after `life` seconds. */
+function streak(a: Vector3, b: Vector3, color: [number, number, number], width: number, life: number) {
+  const d = Vector3.subtract(b, a)
+  const len = Vector3.length(d)
+  if (len < 0.05) return
+  const entity = spare.pop() ?? engine.addEntity()
+  Transform.createOrReplace(entity, {
+    position: Vector3.lerp(a, b, 0.5),
+    rotation: Quaternion.lookRotation(Vector3.normalize(d)),
+    scale: Vector3.create(width, width, len)
+  })
+  MeshRenderer.setBox(entity)
+  Material.setPbrMaterial(entity, glow(color, 6))
+  streaks.push({ entity, life })
+}
+
+type Burst = { entity: Entity; at: Vector3; age: number; life: number; size: number }
+const bursts: Burst[] = []
+
+/** A flash where a shot lands. */
+function burst(at: Vector3, color: [number, number, number], size: number, life: number) {
+  const entity = spare.pop() ?? engine.addEntity()
+  Transform.createOrReplace(entity, { position: at, scale: Vector3.create(size * 0.3, size * 0.3, size * 0.3) })
+  MeshRenderer.setSphere(entity)
+  Material.setPbrMaterial(entity, glow(color, 8))
+  bursts.push({ entity, at, age: 0, life, size })
+}
+
+function retire(entity: Entity) {
+  MeshRenderer.deleteFrom(entity)
+  Material.deleteFrom(entity)
+  Transform.createOrReplace(entity, { position: Vector3.create(CENTER, -50, CENTER), scale: Vector3.Zero() })
+  spare.push(entity)
+}
+
+type Rocket = { entity: Entity; from: Vector3; to: Vector3; t: number; time: number; color: [number, number, number]; land?: () => void }
+const rockets: Rocket[] = []
+
+function rocket(from: Vector3, to: Vector3, speed: number, color: [number, number, number], land?: () => void) {
+  const entity = spare.pop() ?? engine.addEntity()
+  Transform.createOrReplace(entity, { position: from, scale: Vector3.create(0.35, 0.35, 0.35) })
+  MeshRenderer.setSphere(entity)
+  Material.setPbrMaterial(entity, glow(color, 10))
+  rockets.push({ entity, from, to, t: 0, time: Math.max(0.05, Vector3.distance(from, to) / speed), color, land })
+}
+
+function effectsSystem(dt: number) {
+  for (let i = streaks.length - 1; i >= 0; i--) {
+    streaks[i].life -= dt
+    if (streaks[i].life <= 0) retire(streaks.splice(i, 1)[0].entity)
+  }
+  for (let i = bursts.length - 1; i >= 0; i--) {
+    const b = bursts[i]
+    b.age += dt
+    if (b.age >= b.life) {
+      retire(bursts.splice(i, 1)[0].entity)
+      continue
+    }
+    const s = b.size * (0.3 + 0.7 * (b.age / b.life))
+    Transform.getMutable(b.entity).scale = Vector3.create(s, s, s)
+  }
+  for (let i = rockets.length - 1; i >= 0; i--) {
+    const r = rockets[i]
+    r.t += dt
+    const f = Math.min(1, r.t / r.time)
+    const p = Vector3.lerp(r.from, r.to, f)
+    Transform.getMutable(r.entity).position = p
+    if (f < 1) {
+      if (f > 0.03) streak(Vector3.lerp(r.from, r.to, Math.max(0, f - 0.03)), p, r.color, 0.12, 0.12) // a short tail
+      continue
+    }
+    retire(rockets.splice(i, 1)[0].entity)
+    burst(r.to, r.color, 5, 0.35)
+    playSound('explosion', { at: r.to })
+    r.land?.()
+  }
+}
+
+// ------------------------------------------------------------------ damage, sent to the leader
+let pending = 0
+let sendIn = 0
+const MAX_REPORT = 2500 // more than any gun can do between reports: anything bigger is ignored
+
+function reportDamage(amount: number) {
+  if (amount > 0 && !isBossDown()) pending += amount
+}
+
+function damageSystem(dt: number) {
+  sendIn -= dt
+  if (sendIn > 0 || pending <= 0) return
+  sendIn = 0.2
+  if (isLeader()) damageBoss(pending)
+  else bus.emit('bf-dmg', { d: Math.round(pending * 10) / 10 })
+  pending = 0
+}
+
+// ------------------------------------------------------------------ aiming and hitting
+// What the HUD shows about the last hit
+let hitAge = 99
+let hitZone: HitZone = 'arm'
+
+/** For the HUD: the gun in hand, whether it is raised and aimed, how hot it is, and how long ago a shot last landed on the arm. */
+export function weaponHud() {
+  const spec = mine ? WEAPONS[mine.kind] : undefined
+  return { spec, heat, locked, hitAge, hitZone, raised, aiming, scoped: scoped !== undefined, ramp: spec?.mode === 'beam' ? beamBoost(spec) : 1 }
+}
+
+function beamBoost(spec: WeaponSpec) {
+  return 1 + ((spec.rampTo ?? 1) - 1) * Math.min(1, onTarget / (spec.rampTime ?? 1))
+}
+
+/** The sound of each gun firing (the beam cutter's is a loop for as long as it is on). */
+const SHOT: Record<WeaponKind, SoundName> = { pistol: 'gun_pistol', rifle: 'gun_rifle', scatter: 'gun_scatter', launcher: 'gun_launcher', beam: 'beam_zap' }
+let beamHeard = -9 // when this player's beam last fired
+
+type Aim = { origin: Vector3; forward: Vector3; right: Vector3; up: Vector3; muzzle: Vector3 }
+
+/** Where the shot starts and which way it goes: straight out of the middle of the screen. */
+function aim(spec: WeaponSpec): Aim | undefined {
+  const cam = Transform.getOrNull(engine.CameraEntity)
+  const me = Transform.getOrNull(engine.PlayerEntity)
+  if (!cam || !me) return undefined
+  if (scoped?.zoom) {
+    // through the scope: from the scope's own camera, down the middle of the reticle
+    const at = scopePlace(scoped)
+    const right = Vector3.normalize(Vector3.rotate(Vector3.Right(), at.rotation))
+    const up = Vector3.cross(at.forward, right)
+    const muzzle = Vector3.add(Vector3.add(at.position, Vector3.scale(up, -0.1)), Vector3.scale(at.forward, 0.5)) // the streak starts just under the view
+    return { origin: at.position, forward: at.forward, right, up, muzzle }
+  }
+  const forward = Vector3.normalize(Vector3.rotate(Vector3.Forward(), cam.rotation))
+  const right = Vector3.normalize(Vector3.rotate(Vector3.Right(), cam.rotation))
+  const up = Vector3.cross(forward, right)
+  // In third person the camera hangs behind the player. Start the ray level with the player, so
+  // a rail or a wall between the camera and the player's back cannot swallow the shot.
+  const head = Vector3.add(me.position, Vector3.create(0, 1.4, 0))
+  const ahead = Math.max(0, Vector3.dot(Vector3.subtract(head, cam.position), forward))
+  const origin = Vector3.add(cam.position, Vector3.scale(forward, ahead))
+  // the streak is drawn from the muzzle of the gun in front of the camera
+  const [vx, vy, vz] = aiming ? spec.aim : spec.view
+  const muzzle = Vector3.add(Vector3.add(Vector3.add(cam.position, Vector3.scale(right, vx)), Vector3.scale(up, vy + spec.muzzle[0])), Vector3.scale(forward, vz + spec.muzzle[1]))
+  return { origin, forward, right, up, muzzle }
+}
+
+function stray(a: Aim, degrees: number) {
+  if (degrees <= 0) return a.forward
+  const reach = Math.tan((degrees * Math.PI) / 180) * Math.sqrt(Math.random())
+  const turn = Math.random() * Math.PI * 2
+  const off = Vector3.add(Vector3.scale(a.right, reach * Math.cos(turn)), Vector3.scale(a.up, reach * Math.sin(turn)))
+  return Vector3.normalize(Vector3.add(a.forward, off))
+}
+
+// Rays are cast from a small pool of helper entities, one ray each at a time
+const rayPool: Entity[] = []
+let nextRay = 0
+function rayEntity(origin: Vector3) {
+  if (rayPool.length < 12) rayPool.push(engine.addEntity())
+  const e = rayPool[nextRay++ % rayPool.length]
+  Transform.createOrReplace(e, { position: origin })
+  return e
+}
+
+type Landed = { end: Vector3; zone?: HitZone; distance: number }
+
+function cast(origin: Vector3, direction: Vector3, range: number, done: (hit: Landed) => void) {
+  raycastSystem.registerGlobalDirectionRaycast(
+    {
+      entity: rayEntity(origin),
+      opts: { direction, maxDistance: range, queryType: RaycastQueryType.RQT_HIT_FIRST, collisionMask: ColliderLayer.CL_POINTER, continuous: false }
+    },
+    (result) => {
+      const hit = result.hits[0]
+      if (!hit || !hit.position) {
+        done({ end: Vector3.add(origin, Vector3.scale(direction, range)), distance: range })
+        return
+      }
+      const zone = hit.entityId === undefined ? undefined : bossZone(hit.entityId as Entity)
+      done({ end: Vector3.create(hit.position.x, hit.position.y, hit.position.z), zone, distance: hit.length })
+    }
+  )
+}
+
+function fade(spec: WeaponSpec, distance: number) {
+  if (!spec.falloff) return 1
+  const [full, none] = spec.falloff
+  return distance <= full ? 1 : distance >= none ? 0 : 1 - (distance - full) / (none - full)
+}
+
+let hitHeard = 0 // when a hit was last sounded: a scatter gun's eight bolts are one sound, not eight
+
+function landed(zone: HitZone | undefined, damage: number) {
+  if (!zone || damage <= 0) return
+  if (clock - hitHeard >= 0.07) {
+    hitHeard = clock
+    playSound(zone === 'weak' ? 'hit_weak' : 'hit', { pitch: varied(0.06) })
+  }
+  hitAge = 0
+  hitZone = zone
+  reportDamage(zoneDamage(zone, damage))
+}
+
+// tell the others about a shot now and then, so they see it too (not every bolt of a burst)
+let tellIn = 0
+function tell(kind: WeaponKind, a: Vector3, b: Vector3, every: number) {
+  if (tellIn > 0) return
+  tellIn = every
+  const n = (v: number) => Math.round(v * 10) / 10
+  bus.emit('bf-shot', { k: KINDS.indexOf(kind), a: [n(a.x), n(a.y), n(a.z)], b: [n(b.x), n(b.y), n(b.z)] })
+}
+
+function fire(kind: WeaponKind, spec: WeaponSpec) {
+  const a = aim(spec)
+  if (!a) return
+  if (view) animateShot(view, kind, spec.interval * 2.5)
+  if (scoped && spec.scope) scoped.kick += spec.scope.kick // the picture jolts
+  if (spec.mode === 'beam') beamHeard = clock
+  else playSound(SHOT[kind], { pitch: varied() })
+  const w = WEAPON_HANDLING
+  const steady = scoped && spec.scope ? spec.scope.spread : aiming ? w.aimSpread : 1
+  if (spec.mode === 'rocket') {
+    cast(a.origin, a.forward, spec.range, (hit) => {
+      tell(kind, a.muzzle, hit.end, 0)
+      rocket(a.muzzle, hit.end, spec.speed ?? 50, spec.color, () => landed(hit.zone, spec.damage))
+    })
+    return
+  }
+  if (spec.mode === 'beam') {
+    cast(a.origin, a.forward, spec.range, (hit) => {
+      streak(a.muzzle, hit.end, spec.color, w.beamWidth * (0.7 + 0.3 * beamBoost(spec)), spec.interval * 1.6)
+      tell(kind, a.muzzle, hit.end, 0.25)
+      if (hit.zone) {
+        landed(hit.zone, spec.damage * spec.interval * beamBoost(spec))
+        onTarget += spec.interval
+        burst(hit.end, spec.color, 0.5 + 0.3 * beamBoost(spec), 0.12)
+      } else onTarget = 0 // it has to stay on the arm to build up
+    })
+    return
+  }
+  for (let i = 0; i < spec.pellets; i++) {
+    cast(a.origin, stray(a, spec.spread * steady), spec.range, (hit) => {
+      streak(a.muzzle, hit.end, spec.color, w.tracerWidth, w.tracerTime)
+      if (i === 0) tell(kind, a.muzzle, hit.end, 0.15)
+      if (hit.zone) burst(hit.end, spec.color, 0.6, 0.12)
+      landed(hit.zone, spec.damage * fade(spec, hit.distance))
+    })
+  }
+}
+
+function weaponSystem(dt: number) {
+  hitAge += dt
+  tellIn -= dt
+  wait -= dt
+  // everyone hears who is carrying what, again every few seconds for people who have just arrived
+  announceIn -= dt
+  if (announceIn <= 0) {
+    announceIn = 4
+    forgetLeavers()
+    const id = myId()
+    if (mine && id) bus.emit('bf-gun', { id, k: KINDS.indexOf(mine.kind) })
+  }
+  loopSound('beam_loop', clock - beamHeard < 0.22) // the beam's buzz, for as long as it keeps firing
+  if (!mine) return
+  if (inputSystem.isTriggered(InputAction.IA_SECONDARY, PointerEventType.PET_DOWN)) setRaised(!raised)
+  setAiming(raised && (aimLatch || inputSystem.isPressed(InputAction.IA_MODIFIER)))
+  const spec = WEAPONS[mine.kind]
+  // a scoped gun: once it is up, the view goes to the scope
+  const me = Transform.getOrNull(engine.PlayerEntity)
+  if (me && dt > 0) {
+    climb = lastY === undefined ? 0 : (me.position.y - lastY) / dt
+    lastY = me.position.y
+  }
+  aimFor = aiming ? aimFor + dt : 0
+  setScoped(aiming && !!spec.scope && aimFor >= WEAPON_HANDLING.aimTime)
+  if (scoped?.zoom) driveScope(scoped, spec, dt)
+  const held = inputSystem.isPressed(InputAction.IA_POINTER)
+  const clicked = inputSystem.isTriggered(InputAction.IA_POINTER, PointerEventType.PET_DOWN)
+  const wants = raised && (spec.mode === 'auto' || spec.mode === 'beam' ? held : clicked)
+  if (locked && heat <= 0.35) locked = false
+  if (wants && !locked && wait <= 0) {
+    fire(mine.kind, spec)
+    wait = Math.max(wait, -dt) + spec.interval // keeps its rate whatever the frame rate
+    heat += spec.mode === 'beam' ? spec.heat * spec.interval : spec.heat
+    if (heat >= 1) {
+      heat = 1
+      locked = true
+      playSound('overheat')
+    }
+  } else if (!wants || locked) {
+    heat = Math.max(0, heat - spec.cooling * dt)
+    if (spec.mode === 'beam') onTarget = 0
+    if (view && view.clip === 'fire' && loops(mine.kind)) play(view, 'idle', 0) // trigger let go: the rifle and the beam stop at once
+  }
+}
+
+// ------------------------------------------------------------------ setup
+export function setupWeapons() {
+  buildPickups()
+  for (const kind of KINDS) if (WEAPONS[kind].scope) scopeCam(kind) // made now, so the engine has them ready
+  // damage reports from the other players: only the leader's scene acts on them
+  bus.on('bf-dmg', (m: { d?: number }, sender) => {
+    if (sender === 'self' || typeof m?.d !== 'number' || !(m.d > 0) || m.d > MAX_REPORT) return
+    damageBoss(m.d)
+  })
+  // other players' shots, drawn so everyone sees the fight
+  bus.on('bf-shot', (m: { k?: number; a?: number[]; b?: number[] }, sender) => {
+    if (sender === 'self' || !m || !m.a || !m.b || m.a.length !== 3 || m.b.length !== 3) return
+    const kind = KINDS[m.k ?? -1]
+    if (!kind) return
+    const spec = WEAPONS[kind]
+    const shooter = theirs.get(String(sender).toLowerCase())
+    if (shooter && shooter.kind === kind) animateShot(shooter.anim, kind, 0.45) // their gun kicks and flashes in their hand
+    playSound(SHOT[kind], { at: Vector3.create(m.a[0], m.a[1], m.a[2]), pitch: varied() }) // and is heard, fainter the further off
+    const a = Vector3.create(m.a[0], m.a[1], m.a[2])
+    const b = Vector3.create(m.b[0], m.b[1], m.b[2])
+    if (spec.mode === 'rocket') rocket(a, b, spec.speed ?? 50, spec.color)
+    else streak(a, b, spec.color, spec.mode === 'beam' ? WEAPON_HANDLING.beamWidth : WEAPON_HANDLING.tracerWidth, spec.mode === 'beam' ? 0.3 : WEAPON_HANDLING.tracerTime)
+  })
+  bus.on('bf-gun', (m: { id?: string; k?: number }, sender) => {
+    if (sender === 'self' || !m || typeof m.id !== 'string') return
+    const kind = KINDS[m.k ?? -1]
+    if (kind) showTheirGun(m.id.toLowerCase(), kind)
+    else if (m.k === -1) hideTheirGun(m.id.toLowerCase()) // they have been disarmed for a new round
+  })
+  engine.addSystem(animSystem)
+  engine.addSystem(weaponSystem)
+  engine.addSystem(cameraSystem)
+  engine.addSystem(effectsSystem)
+  engine.addSystem(damageSystem)
+}

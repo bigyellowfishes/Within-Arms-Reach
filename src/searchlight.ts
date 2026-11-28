@@ -62,6 +62,11 @@ export function setPursuing(on: boolean) {
   pursuing = on
 }
 
+/** Is the arm after somebody right now? (for the alarm) */
+export function isPursuing() {
+  return pursuing
+}
+
 const ALONG_Z = Quaternion.fromEulerDegrees(90, 0, 0) // cylinders run along +Y; this turns them to +Z
 
 function glow(color: Color3, strength: number, alpha: number) {

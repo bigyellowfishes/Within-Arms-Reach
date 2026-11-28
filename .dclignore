@@ -21,3 +21,19 @@ README.md
 src
 blender
 assets/textures/kb
+
+# first version of the climbing kit, replaced by assets/models/kit
+assets/models/modules
+
+# the first ladder model, replaced by mod_ladder_a and mod_ladder_b
+assets/models/kit/mod_ladder.gltf
+assets/models/kit/mod_ladder.bin
+
+# pieces from the two-band layout, no longer used
+assets/models/kit/mod_platform.gltf
+assets/models/kit/mod_platform.bin
+assets/models/kit/ring_catwalk.gltf
+assets/models/kit/ring_catwalk.bin
+# Editor and agent files, never part of the deployed scene
+cursor.config
+cursorignore

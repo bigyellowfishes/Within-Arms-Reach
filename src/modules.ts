@@ -7,10 +7,12 @@ import {
   ColliderLayer,
   inputSystem,
   pointerEventsSystem,
-  InputAction
+  InputAction,
+  InputModifier,
+  MeshCollider
 } from '@dcl/sdk/ecs'
 import { Vector3, Quaternion } from '@dcl/sdk/math'
-import { movePlayerTo } from '~system/RestrictedActions'
+import { movePlayerTo, triggerSceneEmote, stopEmote } from '~system/RestrictedActions'
 import { CENTER } from './floor'
 import { syncEntity } from '@dcl/sdk/network'
 import { SyncIds } from './sync'
@@ -26,8 +28,8 @@ import { sharedNow } from './clock'
 //           ring catwalk at the blast gates (22.4m), where players spawn.
 //   Rings   CLIMB.ringLevels are fixed ring catwalks all the way round. They never move, so they
 //           are safe ground, checkpoints, and a deck that every route has to cross.
-//   Bands   deck band (against the wall): walkway, platform, ring
-//           front band (in front of it):  stairs, ladder, lift, platform
+//   Band    ONE band, against the wall (R_DECK..R_WALL). Nothing is built in front of it.
+//           Walkways are decks. Stairs, ladders and lifts are one-bay towers with their own decks.
 //   A connector in bay b at level L links the deck at (b, L) with the deck at (b, L+1).
 //
 // Everything except the rings can be moved with moveModule(); the boss drives that.
@@ -42,9 +44,9 @@ export const MAX_LEVEL = CLIMB.topLevel // highest deck level
 /** Fixed ring catwalks, lowest first. Only levels from the spawn ring up to the top count. */
 export const RING_LEVELS = CLIMB.ringLevels.filter((l) => l >= RING_LEVEL && l <= MAX_LEVEL)
 export const isRing = (level: number) => RING_LEVELS.indexOf(level) >= 0
-export const R_FRONT = 53.1 // front edge of the connector band (hangs over the portal)
 export const R_DECK = 57.1 // front edge of the deck band
-export const R_BACK = 62.1 // back of the deck band (against the wall at 63.1)
+export const R_BACK = 62.1 // back edge beam of the deck band
+export const R_WALL = 63.1 // the wall face: a cover plate and the deck's collision carry on back to here
 // Every module model is built around the arena centre, already curved into place for the bay at
 // angle 0. Putting it in bay b is just a rotation about the centre, so it always follows the
 // wall's curve whichever way the engine orients imported models.
@@ -52,16 +54,15 @@ const DOOR_ANGLES = [0, 90, 180, 270]
 
 export type ModuleKind = 'walkway' | 'platform' | 'stairs' | 'ladder' | 'lift'
 
-const MODEL = 'assets/models/modules/'
+const MODEL = 'assets/models/kit/'
 const SRC = {
-  ring: MODEL + 'ring_catwalk.glb',
-  walkway: MODEL + 'mod_walkway.glb',
-  platform: MODEL + 'mod_platform.glb',
-  stairsA: MODEL + 'mod_stairs_a.glb',
-  stairsB: MODEL + 'mod_stairs_b.glb',
-  ladder: MODEL + 'mod_ladder.glb',
-  liftFrame: ['', MODEL + 'mod_lift_frame_1.glb', MODEL + 'mod_lift_frame_2.glb', MODEL + 'mod_lift_frame_3.glb'],
-  liftCar: MODEL + 'mod_lift_car.glb'
+  walkway: MODEL + 'mod_walkway.gltf',
+  stairsA: MODEL + 'mod_stairs_a.gltf',
+  stairsB: MODEL + 'mod_stairs_b.gltf',
+  ladderA: MODEL + 'mod_ladder_a.gltf',
+  ladderB: MODEL + 'mod_ladder_b.gltf',
+  liftFrame: ['', MODEL + 'mod_lift_frame_1.gltf', MODEL + 'mod_lift_frame_2.gltf', MODEL + 'mod_lift_frame_3.gltf'],
+  liftCar: MODEL + 'mod_lift_car.gltf'
 }
 
 export type Module = {
@@ -71,6 +72,8 @@ export type Module = {
   level: number
   entity: Entity
   car?: Entity
+  /** ladders: the box you click to climb */
+  clickBox?: Entity
   variant: number
   /** levels a lift climbs (1-3); 1 for everything else */
   span: number
@@ -86,7 +89,6 @@ export type Module = {
 
 const modules = new Map<number, Module>()
 const deckCells = new Map<string, number>()
-const frontCells = new Map<string, number>()
 let nextId = 1
 
 // Which way the engine turns Blender models: 180 means a model's +X ends up pointing along -X.
@@ -119,21 +121,15 @@ function slotTransform(angle: number, y: number, pull = 0) {
   }
 }
 
+// Which slots a piece fills. There is one band, against the wall, and nothing is built in front
+// of it. A walkway is one deck. Stairs, ladders and lifts are one-bay towers: they bring their own
+// deck at the foot and at the head (lifts: at every level they serve), with the stairwell, hatch
+// or shaft cut through the upper ones, so they fill a slot at each of those levels.
 function cellsFor(kind: ModuleKind, b: number, l: number, span = 1) {
-  switch (kind) {
-    case 'walkway':
-      return { deck: [key(b, l)], front: [] as string[] }
-    case 'platform':
-      return { deck: [key(b, l)], front: [key(b, l)] }
-    case 'stairs':
-    case 'ladder':
-      return { deck: [] as string[], front: [key(b, l)] }
-    case 'lift': { // the car rises through every cell up to its top stop
-      const front: string[] = []
-      for (let k = 0; k <= span; k++) front.push(key(b, l + k))
-      return { deck: [] as string[], front }
-    }
-  }
+  const deck: string[] = []
+  const top = kind === 'walkway' || kind === 'platform' ? l : l + (kind === 'lift' ? span : 1)
+  for (let k = l; k <= top; k++) deck.push(key(b, k))
+  return { deck, front: [] as string[] }
 }
 
 function blockedByGate(b: number, l: number) {
@@ -151,35 +147,88 @@ export function hasDeck(b: number, l: number) {
 export function canPlace(kind: ModuleKind, bay: number, level: number, ignoreId?: number, span = 1) {
   const b = wrap(bay)
   const isDeck = kind === 'walkway' || kind === 'platform'
-  // nothing below the spawn ring: decks start one level above it, connectors start from it.
-  // A ring level is already a deck all the way round, so no deck module goes there.
+  if (!isDeck && kind !== 'lift') span = 1
+  // nothing below the spawn ring: decks start one level above it, towers start from it.
+  // A ring level is already a deck all the way round, so no loose walkway goes there. (A tower
+  // may: its own decks take the place of the ring's in that bay.)
   if (isDeck && (level <= RING_LEVEL || isRing(level) || level > MAX_LEVEL)) return false
   if (!isDeck && (level < RING_LEVEL || level + span > MAX_LEVEL)) return false
-  if (isDeck && blockedByGate(b, level)) return false
+  // decks just above the spawn ring would hang in front of the blast gates
+  const top = isDeck ? level : level + span
+  if (level <= RING_LEVEL + 1 && top >= RING_LEVEL + 1 && blockedByGate(b, RING_LEVEL + 1)) return false
   const cells = cellsFor(kind, b, level, span)
-  const free = (map: Map<string, number>, k: string) => !map.has(k) || map.get(k) === ignoreId
-  return cells.deck.every((k) => free(deckCells, k)) && cells.front.every((k) => free(frontCells, k))
+  if (!cells.deck.every((k) => !deckCells.has(k) || deckCells.get(k) === ignoreId)) return false
+  // nothing may hang on its own: its foot has to stand on a ring level or meet a deck beside it
+  return footJoined(b, level, ignoreId)
+}
+
+/** Is there a deck for a piece's foot at (b, level) to join on to: a ring, or a deck in the bay either side? */
+function footJoined(b: number, level: number, ...ignore: (number | undefined)[]) {
+  if (isRing(level)) return true
+  return [b - 1, b + 1].some((n) => {
+    const id = deckCells.get(key(wrap(n), level))
+    return id !== undefined && ignore.indexOf(id) < 0 && !modules.get(id)?.moving
+  })
+}
+
+/** Would taking this piece away leave one beside it hanging on its own? */
+export function strandsNeighbour(mod: Module): boolean {
+  const seen = new Set<number>()
+  for (let l = mod.level; l <= mod.level + (mod.kind === 'walkway' || mod.kind === 'platform' ? 0 : mod.span); l++) {
+    for (const n of [mod.bay - 1, mod.bay + 1]) {
+      const id = deckCells.get(key(wrap(n), l))
+      if (id === undefined || id === mod.id || seen.has(id)) continue
+      seen.add(id)
+      const other = modules.get(id)!
+      if (other.level === l && !footJoined(other.bay, other.level, mod.id, other.id)) return true
+    }
+  }
+  return false
+}
+
+// The ring catwalks are rows of walkway decks, one per bay, that never move. Where a tower
+// stands on a ring level its own deck takes that bay's place; when it leaves, the ring's deck
+// comes back. So a ring is always whole.
+const ringDecks = new Map<string, Entity>()
+function refreshRing(keys: string[]) {
+  for (const k of keys) {
+    const [b, l] = k.split(':').map(Number)
+    if (!isRing(l)) continue
+    const have = ringDecks.get(k)
+    if (deckCells.has(k)) {
+      if (have !== undefined) {
+        engine.removeEntity(have)
+        ringDecks.delete(k)
+      }
+    } else if (have === undefined) {
+      const e = engine.addEntity()
+      Transform.create(e, slotTransform(bayAngle(b), levelY(l)))
+      gltf(e, SRC.walkway)
+      ringDecks.set(k, e)
+    }
+  }
 }
 
 function claim(mod: Module) {
   const cells = cellsFor(mod.kind, mod.bay, mod.level, mod.span)
   cells.deck.forEach((k) => deckCells.set(k, mod.id))
-  cells.front.forEach((k) => frontCells.set(k, mod.id))
+  refreshRing(cells.deck)
 }
 
 function release(mod: Module) {
   const cells = cellsFor(mod.kind, mod.bay, mod.level, mod.span)
   cells.deck.forEach((k) => deckCells.get(k) === mod.id && deckCells.delete(k))
-  cells.front.forEach((k) => frontCells.get(k) === mod.id && frontCells.delete(k))
+  refreshRing(cells.deck)
 }
 
 // ------------------------------------------------------------------ placing modules
-function gltf(entity: Entity, src: string, walkOnVisible = true) {
+function gltf(entity: Entity, src: string) {
   GltfContainer.create(entity, {
     src,
-    // stairs use their invisible *_collider ramp for walking; everything else its visible mesh
-    visibleMeshesCollisionMask: walkOnVisible ? ColliderLayer.CL_PHYSICS | ColliderLayer.CL_POINTER : ColliderLayer.CL_POINTER,
-    invisibleMeshesCollisionMask: ColliderLayer.CL_PHYSICS
+    // The visible meshes are detail to look at. Every kit piece carries simple invisible
+    // *_collider meshes, and players walk on, bump into and click those alone.
+    visibleMeshesCollisionMask: ColliderLayer.CL_NONE,
+    invisibleMeshesCollisionMask: ColliderLayer.CL_PHYSICS | ColliderLayer.CL_POINTER
   })
 }
 
@@ -192,14 +241,24 @@ export function placeModule(kind: ModuleKind, bay: number, level: number, varian
   const mod: Module = { id: nextId++, kind, bay: b, level, entity, variant, span, fixed, angle: bayAngle(b), y: levelY(level), pull: 0 }
 
   if (kind === 'walkway') gltf(entity, SRC.walkway)
-  if (kind === 'platform') gltf(entity, SRC.platform)
-  if (kind === 'stairs') gltf(entity, variant % 2 ? SRC.stairsB : SRC.stairsA, false)
+  if (kind === 'platform') gltf(entity, SRC.walkway) // there is no separate platform piece any more
+  if (kind === 'stairs') gltf(entity, variant % 2 ? SRC.stairsB : SRC.stairsA)
   if (kind === 'ladder') {
-    gltf(entity, SRC.ladder)
+    gltf(entity, variant % 2 ? SRC.ladderB : SRC.ladderA)
+    // a box round the rungs to click on (the module's own collision is mostly deck)
+    const a = ladderSide(mod) * (LADDER_OFF / LADDER_R)
+    const box = engine.addEntity()
+    Transform.create(box, {
+      parent: entity,
+      position: Vector3.create(-LADDER_R * Math.cos(a), LEVEL_H / 2 + 0.5, -LADDER_R * Math.sin(a)), // model space: see MODEL_FLIP
+      scale: Vector3.create(0.8, LEVEL_H + 1, 0.3)
+    })
+    MeshCollider.setBox(box, ColliderLayer.CL_POINTER)
     pointerEventsSystem.onPointerDown(
-      { entity, opts: { button: InputAction.IA_POINTER, hoverText: 'Climb (or walk into it holding W)', maxDistance: 10 } },
-      () => autoClimb(mod)
+      { entity: box, opts: { button: InputAction.IA_POINTER, hoverText: 'Climb (or walk into it)', maxDistance: 10 } },
+      () => clickLadder(mod)
     )
+    mod.clickBox = box
   }
   if (kind === 'lift') {
     gltf(entity, SRC.liftFrame[span])
@@ -215,101 +274,164 @@ export function placeModule(kind: ModuleKind, bay: number, level: number, varian
 
 /** One ring catwalk per ring level. The model is built at the spawn ring's height, so the others are lifted. */
 export function buildRingCatwalks() {
-  for (const level of RING_LEVELS) {
-    const ring = engine.addEntity()
-    Transform.create(ring, { position: Vector3.create(CENTER, levelY(level) - levelY(RING_LEVEL), CENTER) })
-    gltf(ring, SRC.ring)
-  }
+  const all: string[] = []
+  for (const l of RING_LEVELS) for (let b = 0; b < BAYS; b++) all.push(key(b, l))
+  refreshRing(all)
 }
 
 // ------------------------------------------------------------------ ladders
-// Avatars can't climb, so we carry the player up or down the rungs in small steps:
-//   - walk into a ladder holding W (forward) to climb up, S (back) to climb down, or
-//   - click a ladder: it carries you all the way to the other end on its own.
-// At the end you're stepped onto the deck (or the walkway floor at the bottom).
-const LADDER_R = R_DECK - 1.0 // where the player's body sits while climbing, just in front of the rungs
+// A ladder is a one-bay tower: a deck at its foot and a deck at its head, which it comes up
+// through by a hatch. Its rungs run in and out from the wall, so it is
+// climbed side-on: facing along the wall one way (variant even) or the other (variant odd).
+// Avatars can't climb on their own, so a climb is staged:
+//   1. approach  the player is slid to the rungs, facing them, and their movement keys go off
+//   2. ride      a small invisible step under their feet carries them up through the hatch (or
+//                down from it) while the climbing emote loops (assets/emotes/ladder_*_emote.glb,
+//                made by blender/ladder_emote.py). The emote is timed to LADDER.climbSpeed.
+//   3. leave     at the head they are slid sideways off the hatch onto the deck; at the foot
+//                they are simply standing on the deck. Either way they get their keys back.
+// Start one by clicking the ladder, or by walking into its foot or its head.
+// Why this way: the engine drops an emote the moment the player is teleported or presses a
+// movement key, so a climb made of small teleports can never show one.
+// These three match blender/modules.py (LADDER_R, LADDER_OFF, LADDER_STAND):
+const LADDER_R = R_DECK + 1.7 // the ladder's distance from the arena centre
+const LADDER_OFF = 0.6 // metres along the wall from the bay centre to the rungs
+const LADDER_STAND = 0.4 // the climber's body is this far in front of the rungs
 const CLIMB_SPEED = LADDER.climbSpeed // metres per second
-const CLIMB_STEP = 0.05 // seconds between position updates
-const STEP_OFF = 0.6 // put the player this far above the deck when they step off
-let climb: { mod: Module; y: number; t: number; auto: number } | undefined
+const SLIDE_TIME = 0.28 // seconds to slide on to and off the ladder
+const LADDER_EMOTE = { up: 'assets/emotes/ladder_up_emote.glb', down: 'assets/emotes/ladder_down_emote.glb' }
+type Climb = { mod: Module; dir: 1 | -1; y: number; stage: 'approach' | 'ride' | 'leave'; t: number; step: Entity }
+let climb: Climb | undefined
+let climbCooldown = 0
 
-function ladderNear(p: Vector3): Module | undefined {
+/** +1 or -1: which way along the wall this ladder's climber faces. */
+function ladderSide(mod: Module) {
+  return mod.variant % 2 ? -1 : 1
+}
+/** A point on this ladder's line: `along` metres past the rungs in the direction the climber faces. */
+function ladderPoint(mod: Module, along: number, y: number, r = LADDER_R) {
+  const w = moduleWorldPose(mod)
+  return polar(r, w.angle + (ladderSide(mod) * (LADDER_OFF + along)) / LADDER_R, y)
+}
+
+const lockKeys = () =>
+  InputModifier.createOrReplace(engine.PlayerEntity, {
+    mode: InputModifier.Mode.Standard({ disableWalk: true, disableJog: true, disableRun: true, disableJump: true, disableDoubleJump: true, disableGliding: true })
+  })
+const freeKeys = () => InputModifier.deleteFrom(engine.PlayerEntity)
+
+function placeStep(c: Climb) {
+  // the step's top face is exactly at the player's feet
+  Transform.getMutable(c.step).position = ladderPoint(c.mod, -LADDER_STAND, c.y - 0.1)
+}
+
+function startClimb(mod: Module, dir: 1 | -1) {
+  if (climb || mod.moving) return
+  const w = moduleWorldPose(mod)
+  const y = dir > 0 ? w.y : w.y + LEVEL_H
+  const step = engine.addEntity()
+  Transform.create(step, { scale: Vector3.create(1.1, 0.2, 1.1) })
+  MeshCollider.setBox(step, ColliderLayer.CL_PHYSICS)
+  climb = { mod, dir, y, stage: 'approach', t: 0, step }
+  placeStep(climb)
+  lockKeys()
+  const mine = climb
+  console.log(`Ladder: climbing ${dir > 0 ? 'up' : 'down'} module ${mod.id}`)
+  movePlayerTo({
+    newRelativePosition: ladderPoint(mod, -LADDER_STAND, y),
+    avatarTarget: ladderPoint(mod, 3, y), // face the rungs
+    duration: SLIDE_TIME
+  })
+    .catch((e) => console.log('Ladder approach failed', e))
+    .then(() => beginRide(mine))
+}
+
+function beginRide(c: Climb) {
+  if (climb !== c || c.stage !== 'approach') return
+  c.stage = 'ride'
+  c.t = 0
+  triggerSceneEmote({ src: c.dir > 0 ? LADDER_EMOTE.up : LADDER_EMOTE.down, loop: true }).catch((e) => console.log('Ladder emote failed', e))
+}
+
+function endClimb(cooldown: number) {
+  if (!climb) return
+  engine.removeEntity(climb.step)
+  climb = undefined
+  climbCooldown = cooldown
+  freeKeys()
+}
+
+/** Stop a climb where it is and hand control back (the ladder was taken, or the boss has the player). */
+export function cancelClimb() {
+  if (!climb) return
+  endClimb(1)
+  stopEmote({}).catch(() => {})
+}
+
+/** Click a ladder: go up it from the lower half, down it from the upper half. */
+function clickLadder(mod: Module) {
+  const player = Transform.getOrNull(engine.PlayerEntity)
+  if (!player || climb) return
+  startClimb(mod, player.position.y < moduleWorldPose(mod).y + LEVEL_H / 2 ? 1 : -1)
+}
+
+/** Is the player walking into the foot or the head of a ladder? */
+function walkedIntoLadder(p: Vector3, facing: Vector3): { mod: Module; dir: 1 | -1 } | undefined {
   for (const m of modules.values()) {
     if (m.kind !== 'ladder' || m.moving) continue
-    const w = moduleWorldPose(m)
-    const ladder = polar(LADDER_R, w.angle, 0)
-    const close = Math.hypot(p.x - ladder.x, p.z - ladder.z) < 1.6
-    if (close && p.y > w.y - 1 && p.y < w.y + LEVEL_H + 1) return m
+    const rungs = ladderPoint(m, 0, 0)
+    const dx = rungs.x - p.x
+    const dz = rungs.z - p.z
+    const dist = Math.hypot(dx, dz)
+    if (dist > 1.2 || dist < 0.01) continue
+    if ((facing.x * dx + facing.z * dz) / dist < 0.5) continue // not heading for it
+    if (Math.abs(p.y - m.y) < 1.0) return { mod: m, dir: 1 }
+    if (Math.abs(p.y - (m.y + LEVEL_H)) < 1.0) return { mod: m, dir: -1 }
   }
   return undefined
 }
 
-/** Click a ladder: climb it to the far end without holding a key. */
-function autoClimb(mod: Module) {
-  const player = Transform.getOrNull(engine.PlayerEntity)
-  if (!player || mod.moving) return
-  const w = moduleWorldPose(mod)
-  const goingUp = player.position.y < w.y + LEVEL_H / 2
-  const y = Math.min(Math.max(player.position.y, w.y), w.y + LEVEL_H)
-  climb = { mod, y, t: 0, auto: goingUp ? 1 : -1 }
-  console.log(`Ladder: auto-climbing ${goingUp ? 'up' : 'down'} module ${mod.id}`)
-}
-
 function ladderSystem(dt: number) {
+  climbCooldown = Math.max(0, climbCooldown - dt)
   const player = Transform.getOrNull(engine.PlayerEntity)
   if (!player) return
-  const auto = climb?.auto ?? 0
-  const up = auto ? auto > 0 : inputSystem.isPressed(InputAction.IA_FORWARD)
-  const down = auto ? auto < 0 : inputSystem.isPressed(InputAction.IA_BACKWARD)
-  if (!up && !down) {
-    climb = undefined
-    return
-  }
-  const mod = climb?.mod ?? ladderNear(player.position)
-  if (!mod || mod.moving) {
-    climb = undefined
-    return
-  }
   if (!climb) {
-    climb = { mod, y: player.position.y, t: 0, auto: 0 }
-    console.log(`Ladder: climbing ${up ? 'up' : 'down'} module ${mod.id}`)
-  }
-  const w = moduleWorldPose(climb.mod)
-  const base = w.y
-  const top = w.y + LEVEL_H
-  climb.y += (up ? 1 : -1) * CLIMB_SPEED * dt
-  climb.t += dt
-
-  // reached an end of this section
-  const atTop = up && climb.y >= top - 0.2
-  const atBottom = down && climb.y <= base + 0.05
-  if (atTop || atBottom) {
-    const m = climb.mod
-    const level = atTop ? m.level + 1 : m.level
-    if (!hasDeck(m.bay, level)) {
-      // no deck here: carry on into the ladder section above/below, or stop at the end
-      const id = frontCells.get(key(m.bay, atTop ? m.level + 1 : m.level - 1))
-      const nextLadder = id === undefined ? undefined : modules.get(id)
-      if (nextLadder && nextLadder.kind === 'ladder' && !nextLadder.moving) climb.mod = nextLadder
-      else if (climb.auto) climb = undefined // a clicked climb just stops at a dead end
-      else climb.y = Math.min(Math.max(climb.y, base), top)
-      return
-    }
-    // step off onto the deck behind the ladder, or the walkway floor in front of it at the bottom
-    climb = undefined
-    const r = level === 0 ? R_DECK - 2.5 : (R_DECK + R_BACK) / 2
-    console.log(`Ladder: stepping off at level ${level}`)
-    movePlayerTo({ newRelativePosition: polar(r, w.angle, levelY(level) + STEP_OFF) }).catch((e) =>
-      console.log('Ladder step-off failed', e)
-    )
+    if (climbCooldown > 0 || !inputSystem.isPressed(InputAction.IA_FORWARD)) return
+    const hit = walkedIntoLadder(player.position, Vector3.rotate(Vector3.Forward(), player.rotation))
+    if (hit) startClimb(hit.mod, hit.dir)
     return
   }
-  if (climb.t >= CLIMB_STEP) {
-    climb.t = 0
-    movePlayerTo({ newRelativePosition: polar(LADDER_R, w.angle, climb.y) }).catch((e) =>
-      console.log('Ladder move failed', e)
-    )
+  const c = climb
+  if (c.mod.moving) return cancelClimb() // the boss has taken this ladder
+  c.t += dt
+  if (c.stage === 'approach') {
+    if (c.t > SLIDE_TIME + 0.4) beginRide(c) // in case the slide never reported back
+    return
   }
+  if (c.stage === 'leave') {
+    if (c.t > SLIDE_TIME + 0.15) endClimb(0.8)
+    return
+  }
+
+  // ---- riding the rungs
+  const base = c.mod.y
+  const top = c.mod.y + LEVEL_H
+  c.y += c.dir * CLIMB_SPEED * dt
+  if (c.dir > 0 ? c.y < top : c.y > base) return placeStep(c)
+  c.y = c.dir > 0 ? top : base
+  placeStep(c)
+  stopEmote({}).catch(() => {})
+  if (c.dir < 0) {
+    console.log('Ladder: down at the foot')
+    return endClimb(0.8) // already standing on the foot deck
+  }
+  // up through the hatch: step sideways off it, toward the wall, onto the head deck
+  c.stage = 'leave'
+  c.t = 0
+  console.log('Ladder: stepping off at the head')
+  movePlayerTo({ newRelativePosition: ladderPoint(c.mod, -LADDER_STAND, top, LADDER_R + 1.35), duration: SLIDE_TIME }).catch((e) =>
+    console.log('Ladder step-off failed', e)
+  )
 }
 
 // ------------------------------------------------------------------ moving modules
@@ -486,6 +608,7 @@ function removeModule(mod: Module) {
   if (!modules.has(mod.id)) return
   release(mod)
   if (mod.car) engine.removeEntity(mod.car)
+  if (mod.clickBox) engine.removeEntity(mod.clickBox)
   engine.removeEntity(mod.entity)
   modules.delete(mod.id)
 }
@@ -609,7 +732,7 @@ export function routeCount(excludeId?: number, limit = 3): number {
   for (const m of modules.values()) {
     if (m.id === excludeId || m.moving || !(m.kind === 'stairs' || m.kind === 'ladder' || m.kind === 'lift')) continue
     const top = m.level + m.span
-    if (!deckHere(m.bay, m.level, excludeId) || !deckHere(m.bay, top, excludeId)) continue
+    // a tower joins the deck at its foot to the deck at its head (both are its own)
     const u = node(m.bay, m.level)
     const v = node(m.bay, top)
     if (u === v) continue
@@ -648,18 +771,14 @@ export function moduleAt(p: Vector3): Module | undefined {
   const dx = p.x - CENTER
   const dz = p.z - CENTER
   const r = Math.hypot(dx, dz)
-  if (r < R_FRONT - 0.5 || r > R_BACK + 0.5) return undefined
+  if (r < R_DECK - 0.5 || r > R_WALL + 0.1) return undefined
   let a = Math.atan2(dz, dx) - (MODEL_FLIP * Math.PI) / 180 // back into placement angles
   a = ((a % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)
   const b = Math.floor(a / ((BAY_DEG * Math.PI) / 180)) % BAYS
   const lf = (p.y - LEVEL0) / LEVEL_H
-  let id: number | undefined
-  if (r >= R_DECK) {
-    const l = Math.round(lf)
-    if (Math.abs(lf - l) * LEVEL_H < 1.5) id = deckCells.get(key(b, l))
-  } else {
-    id = frontCells.get(key(b, Math.floor(lf + 0.15))) // on stairs, a ladder, a lift or a platform
-  }
+  // on a deck, or part way up a tower between two of its decks
+  const l = Math.round(lf)
+  const id = Math.abs(lf - l) * LEVEL_H < 1.5 ? deckCells.get(key(b, l)) : deckCells.get(key(b, Math.floor(lf)))
   return id === undefined ? undefined : modules.get(id)
 }
 
@@ -685,11 +804,6 @@ function shuffled<T>(list: readonly T[], rand: () => number): T[] {
   return out
 }
 
-/** Walk sideways at `level` onto the next bay, laying a walkway if needed. */
-function stepSideways(bay: number, level: number, dir: number): boolean {
-  return hasDeck(bay + dir, level) || !!placeModule('walkway', bay + dir, level)
-}
-
 /** One complete climb from the ring to the top deck level, starting in `startBay`. */
 function buildRoute(startBay: number, rand: () => number) {
   let bay = startBay
@@ -702,24 +816,18 @@ function buildRoute(startBay: number, rand: () => number) {
         // lifts climb 1-3 levels; everything else 1
         const span = kind === 'lift' ? Math.min(1 + Math.floor(rand() * 3), MAX_LEVEL - level) : 1
         const next = level + span
-        // need somewhere to arrive and a free connector slot here
-        if (!(hasDeck(bay, next) || canPlace('walkway', bay, next))) continue
+        // a tower stands in this bay and brings its own decks, so it needs the bay clear above
         if (!placeModule(kind, bay, level, Math.floor(rand() * 2), span)) continue
-        // somewhere to step off (a lift's shaft fills the front slot at its top, so no platform there)
-        if (!hasDeck(bay, next) && !(next === MAX_LEVEL && placeModule('platform', bay, next))) {
-          placeModule('walkway', bay, next)
-        }
-        if (kind === 'lift') {
-          // the shaft fills the slots above, so the next climb starts one bay along
-          stepSideways(bay, next, 1)
-          bay += 1
-        }
+        // the next tower can't stand on this one's head deck: it goes in the bay beside it,
+        // where its own foot deck meets this head deck
+        bay += 1
         level = next
         climbed = true
         break
       }
       if (!climbed) {
-        if (!stepSideways(bay, level, 1)) break
+        // no room for a tower in this bay: lay a walkway here instead and try the next bay along
+        if (!hasDeck(bay, level) && !placeModule('walkway', bay, level)) break
         bay += 1
       }
     }
@@ -735,6 +843,11 @@ function buildInitialLayout() {
     starts.push(Math.round(2 + (r * BAYS) / ROUTES))
     buildRoute(starts[r], rand)
   }
+  // a tower fills its bay at two levels or more, so a route can be crowded out
+  // part way up: keep starting new ones from other bays until there are as many as asked for
+  for (let extra = 0; extra < 16 && routeCount(undefined, ROUTES) < ROUTES; extra++) {
+    buildRoute(Math.floor(rand() * BAYS), rand)
+  }
   // walkway spurs branching off the routes
   for (const start of starts) {
     for (let level = RING_LEVEL + 1; level < MAX_LEVEL; level++) {
@@ -742,7 +855,7 @@ function buildInitialLayout() {
       const dir = rand() < 0.5 ? -1 : 1
       let b = start + dir
       for (let k = 0, len = 1 + Math.floor(rand() * 3); k < len; k++, b += dir) {
-        if (!placeModule(rand() < 0.3 ? 'platform' : 'walkway', b, level)) break
+        if (!placeModule('walkway', b, level)) break
       }
     }
   }
@@ -750,7 +863,7 @@ function buildInitialLayout() {
   for (let i = 0; i < CLIMB.extraDecks; i++) {
     const b = Math.floor(rand() * BAYS)
     const level = RING_LEVEL + 1 + Math.floor(rand() * (MAX_LEVEL - RING_LEVEL))
-    if (placeModule(rand() < 0.6 ? 'platform' : 'walkway', b, level) && rand() < 0.5) {
+    if (placeModule('walkway', b, level) && rand() < 0.5) {
       placeModule('walkway', b + 1, level)
     }
   }

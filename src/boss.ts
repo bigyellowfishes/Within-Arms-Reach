@@ -3,10 +3,10 @@ import { syncEntity } from '@dcl/sdk/network'
 import { Vector3, Quaternion } from '@dcl/sdk/math'
 import { FLOOR_TOP, CENTER } from './floor'
 import { buildSearchlight, updateSearchlight, spottedPlayers, setPursuing } from './searchlight'
-import { canPlace, moveModule, allModules, moduleWorldPose, routeCount, getModule, Module, MODEL_FLIP, R_DECK } from './modules'
+import { canPlace, moveModule, allModules, moduleWorldPose, routeCount, getModule, Module, MODEL_FLIP, R_DECK, cancelClimb, strandsNeighbour } from './modules'
 import { isLeader, SyncIds, myId, playerPosition } from './sync'
 import { movePlayerTo } from '~system/RestrictedActions'
-import { CLIMB, GRAB, PLATFORM_MOVES, SEARCH } from './config'
+import { BOSS, CLIMB, COLLISION, GRAB, PLATFORM_MOVES, SEARCH } from './config'
 import { sharedNow } from './clock'
 
 // ============================================================================================
@@ -54,44 +54,95 @@ function joint(parent: Entity | undefined, position: Vector3) {
   return e
 }
 
-function part(parent: Entity, file: string) {
+// ------------------------------------------------------------------ what a shot can hit
+// Every piece of the arm is a target. Shots hit the visible meshes (the pointer layer), so the
+// weapons can tell from the entity they struck which zone it was: the armoured arm, the hand, or
+// one of the glowing cores let into the hand (blender/weapons.py models the core).
+export type HitZone = 'arm' | 'hand' | 'weak'
+const zones = new Map<Entity, HitZone>()
+
+/** Which part of the boss is this entity, if any? */
+export function bossZone(entity: Entity): HitZone | undefined {
+  return zones.get(entity)
+}
+
+// Cores, in the wrist's own frame: +Y runs along the fingers, the palm faces +Z, the back of the
+// hand faces -Z, and the wrist hinge runs along X. The model looks along its own +Z.
+const WEAK_SPOTS: { at: Vector3; yaw: number; size: number }[] = [
+  { at: Vector3.create(0, 5.0, 1.3), yaw: 0, size: 1.5 }, // the middle of the palm: open to you when it reaches for you
+  { at: Vector3.create(0, 6.4, -1.6), yaw: 180, size: 1.3 }, // the back of the hand, behind the knuckles
+  { at: Vector3.create(3.05, -0.46, 0), yaw: 90, size: 1.2 }, // either end of the wrist hinge
+  { at: Vector3.create(-3.05, -0.46, 0), yaw: -90, size: 1.2 }
+]
+
+function buildWeakSpots(wrist: Entity) {
+  for (const spot of WEAK_SPOTS) {
+    const e = engine.addEntity()
+    Transform.create(e, {
+      parent: wrist,
+      position: spot.at,
+      rotation: Quaternion.fromEulerDegrees(0, spot.yaw, 0),
+      scale: Vector3.create(spot.size, spot.size, spot.size)
+    })
+    GltfContainer.create(e, {
+      src: 'assets/models/weapons/weak_core.gltf',
+      visibleMeshesCollisionMask: ColliderLayer.CL_POINTER,
+      invisibleMeshesCollisionMask: ColliderLayer.CL_NONE
+    })
+    zones.set(e, 'weak')
+  }
+}
+
+function part(parent: Entity, file: string, solid: boolean) {
   const e = engine.addEntity()
+  zones.set(e, file === 'boss_hand.gltf' ? 'hand' : 'arm')
   // parts are turned by MODEL_FLIP about the arm's own axis so their front faces the turret's +Z
   Transform.create(e, { parent, rotation: Quaternion.fromEulerDegrees(0, MODEL_FLIP, 0) })
   GltfContainer.create(e, {
     src: PARTS + file,
-    // pointer-only: hittable later, but the moving arm never shoves players around
+    // The visible meshes are what gets clicked and shot (pointer). What players bump into and
+    // stand on is the simple invisible shape wrapped round every piece (blender/colliders.py).
     visibleMeshesCollisionMask: ColliderLayer.CL_POINTER,
-    invisibleMeshesCollisionMask: ColliderLayer.CL_NONE
+    invisibleMeshesCollisionMask: solid ? ColliderLayer.CL_PHYSICS : ColliderLayer.CL_NONE
   })
   return e
 }
 
+// The hand is solid like the rest of the arm, except while it is busy grabbing (see COLLISION).
+let handSolid = COLLISION.hand
+function setHandSolid(solid: boolean) {
+  if (solid === handSolid) return
+  handSolid = solid
+  GltfContainer.getMutable(rig.hand).invisibleMeshesCollisionMask = solid ? ColliderLayer.CL_PHYSICS : ColliderLayer.CL_NONE
+}
+
 export function spawnBoss() {
   const base = joint(undefined, Vector3.create(CENTER, FLOOR_TOP, CENTER))
-  part(base, 'boss_base.gltf')
+  part(base, 'boss_base.gltf', COLLISION.arm)
   const turret = joint(base, Vector3.create(0, TURRET_Y, 0))
-  part(turret, 'boss_turret.gltf')
+  part(turret, 'boss_turret.gltf', COLLISION.arm)
   const shoulder = joint(turret, Vector3.create(0, SHOULDER_Y, 0))
-  part(shoulder, 'boss_upper.gltf')
+  part(shoulder, 'boss_upper.gltf', COLLISION.arm)
   const elbow = joint(shoulder, Vector3.create(0, UPPER, 0))
-  part(elbow, 'boss_fore.gltf')
+  part(elbow, 'boss_fore.gltf', COLLISION.arm)
   const tele1 = joint(elbow, Vector3.create(0, TELE1_BASE, 0))
-  part(tele1, 'boss_tele1.gltf')
+  part(tele1, 'boss_tele1.gltf', COLLISION.arm)
   const tele2 = joint(tele1, Vector3.create(0, 0, 0))
-  part(tele2, 'boss_tele2.gltf')
+  part(tele2, 'boss_tele2.gltf', COLLISION.arm)
   const tele3 = joint(tele2, Vector3.create(0, 0, 0))
-  part(tele3, 'boss_tele3.gltf')
+  part(tele3, 'boss_tele3.gltf', COLLISION.arm)
   const wrist = joint(tele3, Vector3.create(0, TELE_LEN, 0))
-  const hand = part(wrist, 'boss_hand.gltf')
+  const hand = part(wrist, 'boss_hand.gltf', COLLISION.hand)
   Animator.create(hand, {
     states: HAND_CLIPS.map((clip) => ({ clip, playing: clip === 'Idle', loop: clip === 'Idle', shouldReset: true }))
   })
   rig = { base, turret, shoulder, elbow, tele: [tele1, tele2, tele3], wrist, hand }
   buildSearchlight(wrist)
+  buildWeakSpots(wrist)
   boss = base
   applyPose(restPose(0))
   setupBossSync()
+  setupHealthSync()
   engine.addSystem(bossSystem)
   return base
 }
@@ -116,7 +167,7 @@ function applyPose(p: ArmPose) {
 
 // ------------------------------------------------------------------ poses
 const yawToward = (angleRad: number) => 90 - (angleRad * 180) / Math.PI // turret +Z toward that angle
-const SPAWN_ANGLE = Math.PI // players spawn on the ring by the gate on the -X side
+const SPAWN_ANGLE = 0 // players come out of the starting lab's blast door, on the +X side
 
 // Searching: the searchlight flows smoothly through a chain of random look-points, one every
 // SEARCH_STEP seconds. Close points give slow, lingering looks; far ones give fast swings. The
@@ -219,7 +270,7 @@ const GRAB_DIST = R_DECK - 1.5 // fingertips this far from the centre: just in f
 // with the wall at the portal's edge the hand reaches every level, top included
 const BOSS_MAX_LEVEL = CLIMB.topLevel
 
-type Phase = 'idle' | 'reach' | 'grab' | 'carry' | 'release' | 'return'
+type Phase = 'idle' | 'reach' | 'grab' | 'carry' | 'release' | 'return' | 'down'
 type Mode = 'module' | 'player'
 let phase: Phase = 'idle'
 let mode: Mode = 'module'
@@ -273,7 +324,8 @@ const MIN_ROUTES = CLIMB.minRoutes // there must always be at least this many se
 
 /** Can the boss take this module without cutting the climbs to the top below MIN_ROUTES? */
 function movable(m: Module) {
-  return !m.fixed && !m.moving && m.level <= BOSS_MAX_LEVEL && routeCount(m.id, MIN_ROUTES) >= MIN_ROUTES
+  // never one whose neighbour would be left hanging on its own, and never one the routes depend on
+  return !m.fixed && !m.moving && m.level <= BOSS_MAX_LEVEL && !strandsNeighbour(m) && routeCount(m.id, MIN_ROUTES) >= MIN_ROUTES
 }
 
 function tryDestination(mod: Module, minShift: number): boolean {
@@ -313,6 +365,94 @@ function pickPlatformMove(): boolean {
   return false
 }
 
+// ------------------------------------------------------------------ health
+// One health pool for the whole arm, kept by the leader and synced to everyone. Players' scenes
+// work out their own hits and send the damage to the leader (weapons.ts). At zero the arm powers
+// down: it lets go of whatever it holds and hangs limp, and that wins the round. It stays down
+// until round.ts starts the next round. It only takes damage while a fight is on.
+const BossHealth = engine.defineComponent('boss-fight::BossHealth', { hp: Schemas.Number, max: Schemas.Number })
+let healthSync: Entity
+let fighting = false // is a round's fight on? (round.ts says so, every frame)
+
+function setupHealthSync() {
+  healthSync = engine.addEntity()
+  BossHealth.create(healthSync, { hp: BOSS.health, max: BOSS.health })
+  syncEntity(healthSync, [BossHealth.componentId], SyncIds.Health)
+}
+
+/** The arm's health right now, and its full health for this round. */
+export function bossHealth() {
+  const h = healthSync === undefined ? null : BossHealth.getOrNull(healthSync)
+  const max = h && h.max > 0 ? h.max : BOSS.health
+  return { hp: h ? h.hp : max, max }
+}
+
+/** Full health for a fight with this many players: more players, more of it. */
+export function healthFor(players: number) {
+  const extra = Math.max(0, Math.min(BOSS.healthPlayersMax, Math.floor(players)) - 1)
+  return BOSS.health + extra * BOSS.healthPerExtraPlayer
+}
+
+/** round.ts: only during a fight does the arm go for players and take damage. */
+export function setBossFighting(on: boolean) {
+  fighting = on
+}
+
+/** Leader only: the door is opening. Full health, sized for the players who are here. */
+export function startBossFight(players: number) {
+  if (!isLeader()) return
+  const h = BossHealth.getMutable(healthSync)
+  h.max = healthFor(players)
+  h.hp = h.max
+}
+
+/**
+ * Leader only: this many more players have joined a fight already under way. The arm gains a
+ * player's worth of health for each, on its total and on what it has left.
+ */
+export function reinforceBoss(joined: number) {
+  if (!isLeader() || phase === 'down' || !(joined > 0)) return
+  const h = BossHealth.getMutable(healthSync)
+  const more = Math.floor(joined) * BOSS.healthPerExtraPlayer
+  h.max += more
+  h.hp += more
+}
+
+/** Leader only: a new round. A beaten arm powers back up at full health. */
+export function reviveBoss() {
+  if (!isLeader()) return
+  const h = BossHealth.getMutable(healthSync)
+  h.hp = h.max > 0 ? h.max : BOSS.health
+  if (phase === 'down') go('return')
+}
+
+/** What the arm is doing right now (for the sounds). */
+export function bossPhase(): string {
+  return phase
+}
+
+/** Has the arm been beaten (and not yet powered back up)? */
+export function isBossDown() {
+  return phase === 'down'
+}
+
+/** How much of a shot's damage gets through, by where it landed. */
+export function zoneDamage(zone: HitZone, damage: number) {
+  return damage * (zone === 'weak' ? BOSS.weakDamage : zone === 'hand' ? BOSS.handDamage : BOSS.armDamage)
+}
+
+/** Leader only: take this much off the arm's health. Everyone else's call does nothing. */
+export function damageBoss(amount: number) {
+  if (!isLeader() || !fighting || phase === 'down' || !(amount > 0)) return
+  const h = BossHealth.getMutable(healthSync)
+  h.hp = Math.max(0, h.hp - amount)
+}
+
+/** The limp pose it hangs in once beaten: forearm folded down, hand dangling open. */
+function downPose(): ArmPose {
+  return { T: from.T, S: 10, E: 115, W: 35, ext: 0 }
+}
+
 // ------------------------------------------------------------------ multiplayer sync of the boss
 // The leader (see sync.ts) makes every decision and publishes each phase change here; everyone
 // else's boss replays the same phases, so all players see the same reach, grab and carry. A caught
@@ -341,7 +481,7 @@ function setupBossSync() {
   syncEntity(bossSync, [BossState.componentId], SyncIds.Boss)
 }
 
-const PHASE_CLIP: Partial<Record<Phase, HandClip>> = { idle: 'Idle', reach: 'Open', grab: 'Grab', release: 'Release' }
+const PHASE_CLIP: Partial<Record<Phase, HandClip>> = { idle: 'Idle', reach: 'Open', grab: 'Grab', release: 'Release', down: 'Release' }
 
 function enter(next: Phase) {
   phase = next
@@ -385,7 +525,7 @@ function followLeader() {
   caughtAt = Vector3.create(s.caughtX, s.caughtY, s.caughtZ)
   dest = { bay: s.destBay, level: s.destLevel }
   const known = mode === 'player' ? !!victim : !!target
-  enter(known || s.phase === 'idle' || s.phase === 'return' ? (s.phase as Phase) : 'return')
+  enter(known || s.phase === 'idle' || s.phase === 'return' || s.phase === 'down' ? (s.phase as Phase) : 'return')
 }
 
 /** Is the boss holding this player right now? (Being carried must not count as reaching a checkpoint.) */
@@ -396,6 +536,7 @@ export function isCarryingMe(): boolean {
 /** If this player is the one being carried, keep them in the boss's hand. */
 function carryMe(dt: number) {
   if (mode !== 'player' || phase !== 'carry' || victim !== myId()) return
+  cancelClimb() // caught off a ladder: let go of it
   carryStep += dt
   if (carryStep < 0.05) return
   carryStep = 0
@@ -430,17 +571,26 @@ function bossSystem(dt: number) {
     case 'return':
       current = lerpPose(from, restPose(clock), Math.min(1, phaseT / RETURN_TIME))
       break
+    case 'down':
+      current = lerpPose(from, downPose(), Math.min(1, phaseT / BOSS.collapseTime))
+      break
   }
   applyPose(current)
+  const grabbing = phase === 'reach' || phase === 'grab' || phase === 'carry' || phase === 'release'
+  setHandSolid(COLLISION.hand && !(COLLISION.handGhostWhileGrabbing && grabbing))
   updateSearchlight(dt, { turretPos: Vector3.create(CENTER, FLOOR_TOP + TURRET_Y, CENTER), ...current })
   carryMe(dt)
   if (!leader) return
 
   // ---- decisions: only the leader makes these
+  if (phase !== 'down' && bossHealth().hp <= 0) {
+    go('down') // beaten: whatever it was doing, it stops (a player in its hand is simply let go)
+    return
+  }
   switch (phase) {
     case 'idle':
       // always searching: a caught player comes first, otherwise the odd platform move
-      if (phaseT > SPOT_REACT && pickSpotted()) go('reach')
+      if (fighting && phaseT > SPOT_REACT && pickSpotted()) go('reach') // between fights it searches but goes for nobody
       else if (phaseT > nextMoveAt && pickPlatformMove()) go('reach')
       break
     case 'reach':
@@ -474,5 +624,7 @@ function bossSystem(dt: number) {
         go('idle')
       }
       break
+    case 'down':
+      break // it stays down until round.ts starts a new round (reviveBoss)
   }
 }

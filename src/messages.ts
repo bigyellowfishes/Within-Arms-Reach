@@ -33,6 +33,12 @@ export const MESSAGES = {
   /** Damage a player's shots did to one weak spot (its number in src/boss.ts), to overload it. */
   spotHit: Schemas.Map({ i: Schemas.Int, d: Schemas.Float }),
 
+  /**
+   * The arm's evolution (src/boss.ts): its stage (0; 1, the second arm; 2, armoured) and the
+   * share of every hit its armour takes. Sent when it changes.
+   */
+  evolve: Schemas.Map({ stage: Schemas.Int, armour: Schemas.Float }),
+
   /** I put a jump pad down here: pass it on so the others see it and can use it (src/jumppad.ts). */
   pad: Schemas.Map({ x: Schemas.Float, y: Schemas.Float, z: Schemas.Float }),
 

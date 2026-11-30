@@ -37,7 +37,10 @@ function soundscapeSystem() {
     lastBeep = left
   } else lastBeep = 0
   if (round.phase !== seenRound) {
-    if (round.phase === 'fight') playSound('door') // also heard by someone who arrives mid-fight: the door opens for them too
+    if (round.phase === 'fight') {
+      playSound('door') // also heard by someone who arrives mid-fight: the door opens for them too
+      if (round.time < 4) playSound('intro') // the opening music, as the doors begin to open (not for someone arriving later)
+    }
     else if (round.phase === 'escape') playSound('win') // the arm is destroyed (the extraction door plays its own sound)
     else if (round.phase === 'won' && round.escaped) playSound('win')
     else if (round.phase === 'won') playSound('beep', { pitch: 0.45, volume: 1 }) // left behind: the low buzzer

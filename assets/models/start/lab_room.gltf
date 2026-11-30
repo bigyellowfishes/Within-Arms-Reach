@@ -347,27 +347,27 @@
 		{
 			"mimeType":"image/jpeg",
 			"name":"bossfight_atlas_normal.jpg",
-			"uri":"../kit/textures/bossfight_atlas_normal.jpg"
+			"uri":"textures/bossfight_atlas_normal.jpg"
 		},
 		{
 			"mimeType":"image/jpeg",
 			"name":"bossfight_atlas_basecolor.jpg",
-			"uri":"../kit/textures/bossfight_atlas_basecolor.jpg"
+			"uri":"textures/bossfight_atlas_basecolor.jpg"
 		},
 		{
 			"mimeType":"image/jpeg",
 			"name":"bossfight_atlas_orm.jpg",
-			"uri":"../kit/textures/bossfight_atlas_orm.jpg"
+			"uri":"textures/bossfight_atlas_orm.jpg"
 		},
 		{
 			"mimeType":"image/jpeg",
 			"name":"grate_normal.jpg",
-			"uri":"../kit/textures/grate_normal.jpg"
+			"uri":"textures/grate_normal.jpg"
 		},
 		{
 			"mimeType":"image/jpeg",
 			"name":"grate_basecolor.jpg",
-			"uri":"../kit/textures/grate_basecolor.jpg"
+			"uri":"textures/grate_basecolor.jpg"
 		}
 	],
 	"accessors":[

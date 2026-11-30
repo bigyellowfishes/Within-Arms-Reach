@@ -37,15 +37,15 @@ export const CLIMB = {
 
 export const GRAB = {
   /** Seconds a player must stay in the beam before the arm reacts. */
-  spotTime: 0.5,
+  spotTime: 0.05, // 10x: it reacts the moment the light touches you (was 0.5)
   /** Counts as in the beam within this multiple of the beam angle. */
   spotCone: 1.15,
   /** Seconds the light stays red after the player leaves the beam. */
   alarmHold: 2,
   /** After a grab, how soon the arm can go for another spotted player. */
-  spotReact: 1.5,
+  spotReact: 0.15, // 10x (was 1.5)
   /** Seconds the open hand follows the player before it commits. The lock. */
-  reachTime: 3,
+  reachTime: 1.5, // halved (was 3): the platform's shake is the real chance to get away
   /** Seconds from commit to the hand being closed. Also the release time. */
   grabTime: 0.7,
   /** A player further than this from the commit point when the hand closes gets away (metres). */
@@ -56,7 +56,37 @@ export const GRAB = {
   dropRadius: 47,
   dropHeight: 16,
   /** Seconds for the arm to swing back to searching. */
-  returnTime: 3
+  returnTime: 1, // (was 3)
+  /**
+   * When it goes for someone standing on (or climbing) a piece of the wall, the arm takes the
+   * piece instead of the player: it grips it, shakes it, hauls it out and drops it into the
+   * portal with anyone still on it. The piece is gone for the rest of the round. (Never one the
+   * climb to the top depends on: then, and on a ring catwalk, it grabs the player as before.)
+   */
+  takePlatform: true,
+  /**
+   * Now and then it grabs the player instead, platform or not: this share of its grabs. Caught,
+   * they vanish inside its clenched fist (their avatar and gun hidden), and their view becomes a
+   * steady camera following the fist out over the portal, instead of being jolted about.
+   */
+  playerGrabChance: 0.3,
+  /**
+   * Only take pieces the climb to the top can do without (and none whose going leaves a neighbour
+   * hanging)? false: it takes whatever piece the player is on, every time, even if that cuts the
+   * way up. Only the fixed ring catwalks are safe from it (there it grabs the player).
+   */
+  keepClimbable: false,
+  /** Seconds from gripping a piece to it sinking into the portal. The first quarter is the shake: the chance to jump clear. */
+  platformDropTime: 6,
+  /**
+   * The opening move: as the lab's blast door opens at the start of a fight, the hand reaches in
+   * through the doorway for one player picked at random, drags them out and drops them in the
+   * portal (they come back in the lab, as anyone the portal takes). There is no dodging this one.
+   * It sets off `openingDelay` seconds after the door starts to open, so the hand closes just as
+   * the door is fully open (START.openTime 3.5 minus reachTime 1.5).
+   */
+  openingGrab: true,
+  openingDelay: 2
 }
 
 export const PLATFORM_MOVES = {
@@ -66,8 +96,8 @@ export const PLATFORM_MOVES = {
    */
   armEnabled: true,
   /** Seconds of searching with nobody found between the arm's own platform moves: random in this range. */
-  everyMin: 8,
-  everyMax: 16,
+  everyMin: 0.8, // 10x (was 8 to 16)
+  everyMax: 1.6,
   /** Seconds a platform spends in the hand on its way to a new spot. */
   moveTime: 6,
   /**
@@ -115,7 +145,42 @@ export const SPECIAL = {
    * (which comes first changes from round to round). 'shuffle': pieces tear out and land
    * elsewhere. 'carousel': whole floors turn round the wall (CAROUSEL).
    */
-  attacks: ['shuffle', 'carousel'] as ('shuffle' | 'carousel')[]
+  attacks: ['shuffle'] as ('shuffle' | 'carousel')[]
+}
+
+/**
+ * The wall opens upward as the arm is worn down (modules.ts: the sealed floors). `levels` are the
+ * lowest level shut: at the start (floor 9 up is shut, so the pistols, rifles and scatter guns of
+ * floors 3 to 7 are in reach), once the arm evolves its second arm (to the rocket launchers of
+ * floor 11), and once it armours up (to the beam cutters of floor 15). When the arm is destroyed
+ * the last of it opens, to the dropship on 17. The stages follow EVOLVE's thirds.
+ */
+export const UNLOCK = {
+  levels: [9, 12, 17] as number[]
+}
+
+/**
+ * The arm evolves twice as it is worn down (boss.ts). At `secondArmAt` of its health left it
+ * grows a second arm out of the back of its turret (over `growTime` seconds). At `repairAt` left
+ * it repairs itself, once a fight, back up to between the two `repairTo` shares of its health.
+ * (The armour stage it used to have is still here, switched off: `armour`, `finishBy`,
+ * `armourMax` and `armourEvery`.)
+ */
+export const EVOLVE = {
+  secondArmAt: 2 / 3,
+  growTime: 3,
+  /** The second arm's size against the first, and how far behind and below the first's shoulder it is mounted (metres). */
+  secondArmSize: 0.85,
+  secondArmBack: 7,
+  secondArmDrop: 2,
+  /** Once a fight, at `repairAt` of its health left, it repairs itself to between these shares of its full health. */
+  repairAt: 1 / 3,
+  repairTo: [0.5, 0.6] as [number, number],
+  /** The old armour stage, replaced by the repair (left switched off). */
+  armour: false,
+  finishBy: 0.6,
+  armourMax: 0.6,
+  armourEvery: 5
 }
 
 /**
@@ -139,14 +204,14 @@ export const AGGRO = {
   /** The arm goes for whoever is hurting it. false: only for players the searchlight catches. */
   enabled: true,
   /** Damage a player must have done lately to draw it (a pistol on the hand does about 55 a second). */
-  threshold: 150,
+  threshold: 15, // 10x: almost any shooting draws it (was 150)
   /** How fast that fades when they stop shooting (damage forgotten per second). */
-  cooling: 25
+  cooling: 2.5 // 10x: it holds a grudge ten times as long (was 25)
 }
 
 export const SEARCH = {
   /** Seconds between the look-points the search flows through. Lower is a faster sweep. */
-  step: 1.8,
+  step: 0.9, // twice as fast a sweep (was 1.8)
   /** Degrees the search centre creeps round the arena per look. */
   drift: 23,
   /** Spread of each look either side of that centre (degrees). */
@@ -201,7 +266,9 @@ export const LADDER = {
    * Metres per second. The climbing emote's hands and feet are timed to this: it must equal
    * STRIDE / LOOP in blender/ladder_emote.py (1.02 m every 0.4 s). Change one, change the other.
    */
-  climbSpeed: 2.55
+  climbSpeed: 2.55,
+  /** Can players climb down a ladder too? Off: ladders only go up. */
+  climbDown: true
 }
 
 export const LIFT = {
@@ -218,6 +285,11 @@ export const ROUND = {
    * dropship in the extraction bay at the top. The HUD counts this down.
    */
   fightTime: 300,
+  /**
+   * The moment the first player makes it aboard the dropship, the clock drops to this many
+   * seconds (if it had more left): everyone else has that long to get there. 0: no drop.
+   */
+  firstOutLeft: 60,
   /** Seconds the win is shown before the next round begins. */
   celebrate: 20,
   /** Seconds the loss is shown, when the clock runs out, before the next round begins. */
@@ -244,7 +316,7 @@ export const SOUND = {
     gun_pistol: 0.7, gun_rifle: 0.55, gun_scatter: 0.85, gun_launcher: 0.9, explosion: 1, beam_loop: 0.4, beam_zap: 0.45,
     hit: 0.35, hit_weak: 0.6, overheat: 0.5, pickup: 0.7, raise: 0.45, lower: 0.4, scope: 0.4,
     servo: 0.5, clamp: 0.8, alarm_loop: 0.22, power_down: 0.9, power_up: 0.6,
-    beep: 0.5, door: 0.8, win: 0.8, portal: 0.7, lab_loop: 0.25, engine_loop: 0.5
+    beep: 0.5, door: 0.8, win: 0.8, portal: 0.7, lab_loop: 0.25, engine_loop: 0.5, intro: 0.8
   } as Record<string, number>
 }
 
@@ -273,6 +345,11 @@ export const SERVER = {
 /** The arm's health, and how much of a shot gets through depending on where it lands. */
 export const BOSS = {
   /**
+   * How quickly the arm players see catches up with where it should be (a second). The drawn arm
+   * eases towards the pose instead of ever jumping to it: higher is snappier, lower is smoother.
+   */
+  poseSmoothing: 7,
+  /**
    * Full health when one player fights it alone, and how much each further player adds: those
    * there when the door opens, and anyone who joins the fight after that (up to
    * `healthPlayersMax` players in all). Aimed at a fight of about four minutes however many
@@ -287,8 +364,8 @@ export const BOSS = {
   handDamage: 1,
   /**
    * Share that gets through on a weak spot: anything glowing red on the arm. That is the four
-   * cores in the hand, the turret's eye, the elbow's eye, the palm's sensor eyes and the heat
-   * vents down each side of the palm: nine in all (src/boss.ts).
+   * cores in the hand, the turret's eye, the elbow's eye, the palm's sensor eyes, the heat
+   * vents down each side of the palm and the searchlight under the hand: ten in all (src/boss.ts).
    */
   weakDamage: 3,
   /** If shooting the turret's big red eye does not count as a weak spot, set this: the eyes' hit boxes are on the wrong side. */
@@ -324,6 +401,8 @@ export const EXTRACTION = {
   /** The dropship lifting off when the round is won: seconds of engines spooling up, seconds climbing, and the height it hovers at (metres; more would take its tail fins over the scene's height limit). */
   spoolTime: 2,
   climbTime: 4,
+  /** Seconds the dropship's rear shutter takes to roll down at lift-off (it climbs after spoolTime). */
+  shutterTime: 1.6,
   hover: 4,
   /** Players who make it into the cabin are held there: no walking, running or jumping until the round ends. */
   freezeAboard: true,
@@ -374,6 +453,11 @@ export type WeaponSpec = {
   cooling: number
   /** Rocket only: metres per second. */
   speed?: number
+  /**
+   * Overheats on a count of shots rather than a heat bar: `shots` fired within `within`
+   * seconds locks it for `lockFor` seconds. (The launcher's; it has no heat otherwise.)
+   */
+  overheat?: { shots: number; within: number; lockFor: number }
   /** Beam only: damage climbs to this many times `damage` over `rampTime` seconds kept on target. */
   rampTo?: number
   rampTime?: number
@@ -402,7 +486,7 @@ export const WEAPONS: Record<WeaponKind, WeaponSpec> = {
   pistol: {
     name: 'Pulse Pistol', model: 'assets/models/weapons/gun_pistol.gltf', color: [0.15, 0.8, 1.0],
     mode: 'semi', damage: 12, interval: 0.22, pellets: 1, spread: 0.15, range: 160,
-    heat: 0.06, cooling: 0.5, middle: [-0.007, 0.001], muzzle: [0.0495, 0.1], clip: 0.2, view: [0.14, -0.15, 0.36], aim: [0, -0.088, 0.3]
+    heat: 0.15, cooling: 0.3, middle: [-0.007, 0.001], muzzle: [0.0495, 0.1], clip: 0.2, view: [0.14, -0.15, 0.36], aim: [0, -0.088, 0.3]
   },
   rifle: {
     name: 'Auto Rifle', model: 'assets/models/weapons/gun_rifle.gltf', color: [0.2, 1.0, 0.8],
@@ -412,19 +496,20 @@ export const WEAPONS: Record<WeaponKind, WeaponSpec> = {
   },
   scatter: {
     name: 'Scatter Gun', model: 'assets/models/weapons/gun_scatter.gltf', color: [1.0, 0.55, 0.08],
-    mode: 'semi', damage: 9, interval: 0.85, pellets: 8, spread: 2.5, range: 200,
-    heat: 0.2, cooling: 0.3, middle: [0.002, 0.142], muzzle: [0.066, 0.68], clip: 0.78, view: [0.14, -0.19, 0.3], aim: [0, -0.127, 0.22]
+    mode: 'semi', damage: 9, interval: 0.85, pellets: 8, spread: 1.5, range: 200,
+    heat: 0.32, cooling: 0.2, middle: [0.002, 0.142], muzzle: [0.066, 0.68], clip: 0.78, view: [0.14, -0.19, 0.3], aim: [0, -0.127, 0.22]
   },
   launcher: {
     name: 'Launcher', model: 'assets/models/weapons/gun_launcher.gltf', color: [1.0, 0.2, 0.9],
-    mode: 'rocket', damage: 220, interval: 2.4, pellets: 1, spread: 0, range: 200, speed: 55,
+    mode: 'rocket', damage: 220, interval: 2, pellets: 1, spread: 0, range: 200, speed: 55,
     heat: 0, cooling: 1, middle: [0.066, 0.028], muzzle: [0.105, 0.58], clip: 2.2, view: [0.2, -0.24, 0.3], aim: [0.09, -0.21, 0.24],
+    overheat: { shots: 3, within: 10, lockFor: 5 }, // 3 rockets in 10 seconds: out of action for 5
     scope: { fov: 28, spread: 1, kick: 1.5 }
   },
   beam: {
     name: 'Beam Cutter', model: 'assets/models/weapons/gun_beam.gltf', color: [0.7, 0.25, 1.0],
     mode: 'beam', damage: 27, interval: 0.1, pellets: 1, spread: 0, range: 120, rampTo: 3, rampTime: 2.5,
-    heat: 0.16, cooling: 0.22, middle: [0.034, 0.169], muzzle: [0.06, 0.71], clip: 0.4, view: [0.17, -0.25, 0.3], aim: [0, -0.2, 0.24]
+    heat: 0, cooling: 0.18, middle: [0.034, 0.169], muzzle: [0.06, 0.71], clip: 0.4, view: [0.17, -0.25, 0.3], aim: [0, -0.2, 0.24] // heat 0: no overheating, it fires for as long as you hold it
   }
 }
 
@@ -468,18 +553,20 @@ export const JUMP_PAD = {
 export const WEAPON_HANDLING = {
   /** Distance from the wall face to a pickup (metres). */
   pickupFromWall: 1.6,
+  /** How big a pickup's gun is, against the size it is in the hand. */
+  pickupScale: 2,
   /** A pickup's gun floats this high over the deck, rising and falling by `bob` either way every `bobTime` seconds. */
-  floatHeight: 1.15,
+  floatHeight: 1.5,
   bob: 0.07,
   bobTime: 1.8,
   /** Degrees a second a pickup's gun turns, and how far its muzzle is tipped up (degrees). */
   spin: 45,
   tilt: 12,
   /** The pickup's glow: the ball of light round the gun, the column over it and the ring on the deck (metres). */
-  glowSize: 1.5,
-  shaftHeight: 3.2,
-  shaftWidth: 0.7,
-  ringSize: 1.5,
+  glowSize: 2.8,
+  shaftHeight: 4.5,
+  shaftWidth: 1.1,
+  ringSize: 2.4,
   /** How close you must be to take a gun with E (metres). */
   takeDistance: 4,
   /**
@@ -489,7 +576,7 @@ export const WEAPON_HANDLING = {
    * only E.
    */
   walkOverTake: true,
-  walkOverRadius: 0.9,
+  walkOverRadius: 1.2,
   /**
    * How the gun sits in the avatar's right hand: an offset (metres) and a turn (degrees) from the
    * hand bone. This is a first guess that has not been seen in the engine: if the gun points the
@@ -536,7 +623,7 @@ export const WEAPON_HANDLING = {
    * engine's jog and run speeds, so only running (Shift held) does it; the console logs the speed
    * each time it holsters, to tune by.
    */
-  holsterWhenRunning: true,
+  holsterWhenRunning: false,
   holsterSpeed: 9,
   unholsterSpeed: 6,
   scopeStillSpeed: 0.4,

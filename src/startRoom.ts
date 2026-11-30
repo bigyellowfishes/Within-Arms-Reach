@@ -1,5 +1,5 @@
-import { engine, Entity, Transform, GltfContainer, ColliderLayer, LightSource, MeshCollider } from '@dcl/sdk/ecs'
-import { Vector3, Color3 } from '@dcl/sdk/math'
+import { engine, Entity, Transform, GltfContainer, ColliderLayer, LightSource, MeshCollider, MeshRenderer, Material } from '@dcl/sdk/ecs'
+import { Vector3, Color3, Color4 } from '@dcl/sdk/math'
 import { CENTER } from './floor'
 import { START } from './config'
 
@@ -25,9 +25,22 @@ function solidFloor() {
   MeshCollider.setBox(e, ColliderLayer.CL_PHYSICS)
 }
 
-function model(file: string) {
+// The lab's door jambs (blender/lab_room.py, 63.4 to 63.82 m out, 5.92 to 6.34 m either side)
+// and the arena wall's door frame (blender/lab_walls.py, inside the wall's face) do not quite meet,
+// leaving a slit either side of the doorway you can see light through. A dark steel block closes
+// each, from the wall's frame to the lab's jamb, the doorway's full height.
+function doorwayFillers() {
+  for (const side of [-1, 1]) {
+    const e = engine.addEntity()
+    Transform.create(e, { position: Vector3.create(CENTER + 63.0, 22.4 + 4.4, CENTER + side * 6.17), scale: Vector3.create(1.3, 8.8, 0.55) })
+    MeshRenderer.setBox(e)
+    Material.setPbrMaterial(e, { albedoColor: Color4.create(0.07, 0.075, 0.09, 1), metallic: 0.75, roughness: 0.5 })
+  }
+}
+
+function model(file: string, lift = 0) {
   const e = engine.addEntity()
-  Transform.create(e, { position: Vector3.create(CENTER, 0, CENTER) })
+  Transform.create(e, { position: Vector3.create(CENTER, lift, CENTER) })
   GltfContainer.create(e, {
     src: MODELS + file,
     visibleMeshesCollisionMask: ColliderLayer.CL_NONE,
@@ -66,7 +79,10 @@ const LAMPS = [Vector3.create(67.5, 30.6, 0), Vector3.create(75.5, 30.6, 0)]
 
 export function buildStartRoom() {
   solidFloor()
-  model('lab_room.gltf')
+  // a hair up: its threshold plate is at exactly the height of the wall's ledge in the doorway
+  // (22.4 m), and two surfaces at one height flicker against each other; now it sits just on top
+  model('lab_room.gltf', 0.012)
+  doorwayFillers()
   if (START.lightIntensity > 0) {
     for (const at of LAMPS) {
       const lamp = engine.addEntity()

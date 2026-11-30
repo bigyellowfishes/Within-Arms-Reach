@@ -182,7 +182,7 @@ function padSystem(dt: number) {
       rechargeIn = charges < JUMP_PAD.charges ? JUMP_PAD.recharge : 0
     }
   }
-  if (inputSystem.isTriggered(InputAction.IA_ACTION_3, PointerEventType.PET_DOWN) || wantThrow) startThrow()
+  if (inputSystem.isTriggered(InputAction.IA_SECONDARY, PointerEventType.PET_DOWN) || wantThrow) startThrow() // F throws one
   wantThrow = false
   // old pads go
   for (const [owner, p] of [...pads]) if (clock >= p.until) removePad(owner)

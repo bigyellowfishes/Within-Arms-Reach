@@ -4,7 +4,9 @@ import { CENTER } from './floor'
 import { SOUND } from './config'
 
 // ============================================================================================
-// Playing sounds. The files are in assets/sounds/, all synthesised by tools/sounds.py; how loud
+// Playing sounds. The files are in assets/sounds/: the guns and hits synthesised by
+// tools/sounds.py, the rest recordings licensed from Envato (assets/sounds/SOURCES.md), and the
+// intro music; how loud
 // each one plays is SOUND.volume in config.ts.
 //
 // Every sound is played "global" (the same in both ears wherever its entity is) and this code
@@ -22,7 +24,7 @@ const VOICES = {
   gun_pistol: 3, gun_rifle: 5, gun_scatter: 2, gun_launcher: 2, explosion: 6, beam_zap: 3,
   hit: 4, hit_weak: 3, overheat: 1, pickup: 1, raise: 1, lower: 1, scope: 1,
   servo: 1, clamp: 1, power_down: 1, power_up: 1, beep: 2, door: 1, win: 1, portal: 1,
-  beam_loop: 1, alarm_loop: 1, lab_loop: 1, engine_loop: 1
+  beam_loop: 1, alarm_loop: 1, lab_loop: 1, engine_loop: 1, intro: 1
 }
 export type SoundName = keyof typeof VOICES
 

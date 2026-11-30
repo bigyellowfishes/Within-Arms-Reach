@@ -2,7 +2,7 @@ import { engine } from '@dcl/sdk/ecs'
 import { room } from './messages'
 import { markServer, reportPlayer, forgetAbsent, playerCount } from './sync'
 import { buildModules, wallStep, wallWire, takeWallDirty, allModules } from './modules'
-import { spawnBoss, bossStep, bossWire, takeBossDirty, bossHealth, takeHealthDirty, damageBoss, bossPhase, spotHit, spotsWire, takeSpotsDirty } from './boss'
+import { spawnBoss, bossStep, bossWire, takeBossDirty, bossHealth, takeHealthDirty, damageBoss, bossPhase, spotHit, spotsWire, takeSpotsDirty, evolveWire, takeEvolveDirty } from './boss'
 import { roundStep, roundWire, takeRoundDirty, roundHud, outWire, takeOutDirty } from './round'
 import { SERVER, WEAPONS } from './config'
 
@@ -66,6 +66,7 @@ export function runServer(): void {
     sendHealth(to)
     void room.send('boss', { json: bossWire() }, { to })
     void room.send('spots', { json: spotsWire() }, { to })
+    void room.send('evolve', evolveWire(), { to })
     void room.send('wall', { json: wallWire() }, { to })
     void room.send('guns', { json: JSON.stringify(guns) }, { to })
     void room.send('out', { json: outWire() }, { to })
@@ -183,6 +184,7 @@ export function runServer(): void {
       if (repeat) repeatAt = t
       if (takeBossDirty() || repeat) void room.send('boss', { json: bossWire() })
       if (takeSpotsDirty() || repeat) void room.send('spots', { json: spotsWire() })
+      if (takeEvolveDirty() || repeat) void room.send('evolve', evolveWire())
       if (takeWallDirty() || repeat) void room.send('wall', { json: wallWire() })
       if (takeOutDirty() || repeat) void room.send('out', { json: outWire() })
       if (gunsDirty || repeat) {

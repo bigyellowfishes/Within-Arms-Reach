@@ -3,13 +3,13 @@ import { Vector3 } from '@dcl/sdk/math'
 import { movePlayerTo } from '~system/RestrictedActions'
 import { isHeadless, isLeader, myId, playerCount, scenePlayers } from './sync'
 import { sharedNow } from './clock'
-import { bossHealth, startBossFight, reinforceBoss, reviveBoss, setBossFighting } from './boss'
+import { bossHealth, startBossFight, reinforceBoss, reviveBoss, setBossFighting, bossEvolution } from './boss'
 import { openStartDoor, closeStartDoor } from './startRoom'
 import { inExtraction, openExtractionDoor, closeExtractionDoor, launchDropship } from './extraction'
 import { resetCheckpoint } from './respawn'
-import { setTopSealed } from './modules'
+import { setSealLevel } from './modules'
 import { dropWeapon } from './weapons'
-import { BOSS, EXTRACTION, ROUND } from './config'
+import { BOSS, EXTRACTION, ROUND, UNLOCK } from './config'
 
 // ============================================================================================
 // Rounds. A round is one fight, and it can be won:
@@ -62,6 +62,7 @@ let emptyFor = 0
 let seenPhase: RoundPhase | undefined
 let seenRound = 0
 let heard = false // has this scene heard the round from the server yet?
+let cutBy = 0 // server: seconds the clock was cut by when the first player escaped (so the round's time stays true)
 
 // Who has escaped this round (addresses), and how many players there were to escape.
 const out = new Set<string>()
@@ -248,6 +249,7 @@ function decide(dt: number) {
       // the arm is destroyed: the extraction door opens and the clock runs on (s.at stays)
       s.took = Math.max(0, now - s.at)
       s.phase = 'escape'
+      cutBy = 0
       out.clear()
       outOf = Math.max(1, playerCount())
       outDirty = true
@@ -274,6 +276,16 @@ function decide(dt: number) {
         out.add(p.id)
         outDirty = true
         console.log('[SERVER] escaped: ' + p.id + ' (' + out.size + ' out)')
+        // the first one out: the clock drops to ROUND.firstOutLeft for everyone else. (The
+        // clock counts from s.at, so it is moved back; cutBy remembers by how much.)
+        const left = ROUND.fightTime - (now - s.at)
+        if (out.size === 1 && ROUND.firstOutLeft > 0 && left > ROUND.firstOutLeft) {
+          const cut = left - ROUND.firstOutLeft
+          s.at -= cut
+          cutBy += cut
+          dirty = true
+          console.log('[SERVER] first out: the clock drops to ' + ROUND.firstOutLeft + ' s')
+        }
       }
     }
     const present = playerCount()
@@ -283,7 +295,7 @@ function decide(dt: number) {
     }
     const everyone = players.length > 0 && players.every((p) => out.has(p.id))
     if (everyone || now - s.at >= ROUND.fightTime) {
-      s.took = Math.max(0, now - s.at)
+      s.took = Math.max(0, now - s.at - cutBy) // the time it really took, not counting the cut
       s.phase = out.size > 0 ? 'won' : 'lost'
       s.at = now
       outOf = Math.max(outOf, out.size)
@@ -300,6 +312,10 @@ export function roundStep(dt: number) {
   setBossFighting(s.phase === 'fight', roundHud().left / ROUND.fightTime)
   if (isHeadless()) return // the server has no door and no player
   if (!heard && !isLeader()) return // nothing from the server yet: the door stays as it was built, shut
+  // every frame, not just when the phase changes: the wall opens upward as the arm is worn down
+  // (its stages come in the middle of a fight), and the top with the extraction door
+  const stage = bossEvolution().stage
+  setSealLevel(s.phase === 'escape' || s.phase === 'won' ? undefined : UNLOCK.levels[Math.min(stage, UNLOCK.levels.length - 1)])
   if (s.phase === seenPhase && s.round === seenRound) return
   const before = seenPhase
   seenPhase = s.phase
@@ -311,7 +327,6 @@ export function roundStep(dt: number) {
   } else openStartDoor() // fight, escape, won or lost: the way out of the lab stays open
   if (s.phase === 'escape' || s.phase === 'won') openExtractionDoor()
   else closeExtractionDoor()
-  setTopSealed(s.phase !== 'escape' && s.phase !== 'won') // the top deck opens with the extraction door
   if (s.phase === 'won') launchDropship() // away with whoever made it aboard
 }
 

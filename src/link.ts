@@ -3,7 +3,7 @@ import { getPlayer } from '@dcl/sdk/players'
 import { room } from './messages'
 import { noteServerTime, serverAlive } from './clock'
 import { applyRound, applyOut } from './round'
-import { applyBossWire, applyHealth, applySpots } from './boss'
+import { applyBossWire, applyHealth, applySpots, applyEvolve } from './boss'
 import { applyWallWire } from './modules'
 import { SERVER } from './config'
 
@@ -27,6 +27,7 @@ export function setupLink() {
   room.onMessage('health', (d) => applyHealth(d.hp, d.max))
   room.onMessage('boss', (d) => applyBossWire(d.json))
   room.onMessage('spots', (d) => applySpots(d.json))
+  room.onMessage('evolve', (d) => applyEvolve(d.stage, d.armour))
   room.onMessage('wall', (d) => applyWallWire(d.json))
   room.onMessage('out', (d) => applyOut(d.json))
 

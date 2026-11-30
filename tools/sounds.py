@@ -1,4 +1,6 @@
-"""Every sound in the game, synthesised from nothing (no samples, so nothing to license).
+"""The game's synthesised sounds: the guns and the hits (no samples, so nothing to license). The
+rest are recordings, licensed from Envato (assets/sounds/SOURCES.md), and RECORDED below keeps
+this script from writing over them.
 
 Run from the scene folder (needs Python with numpy and scipy, and ffmpeg on the path):
   python3 tools/sounds.py
@@ -229,8 +231,22 @@ def beam_zap():
 
 # ------------------------------------------------------------------ hits, heat and handling
 def hit():
-    """A bolt landing on armour: a short dull tick."""
-    return fade(mix(struck([1250, 1930, 2710], 0.09, 0.022) * 0.8, highpass(noise(0.02), 3000) * decay(N(0.02), 0.003) * 0.6))
+    """A bolt landing on armour: a hit marker. A crisp, punchy tick: a bright snap of noise over a
+    short low knock and a thump underneath, all over in a few hundredths of a second. Pitched well
+    down from the usual hit marker, so it sits with the arm's weight rather than chirping."""
+    # (the old tick's random draws, still taken, so every sound after this one comes out as before)
+    struck([1250, 1930, 2710], 0.09, 0.022)
+    noise(0.02)
+    own = np.random.default_rng(23)
+    n = N(0.085)
+    x = np.arange(n) / SR
+    ramp = np.minimum(1, x / 0.006)                                   # in over six thousandths of a second
+    knock = (np.sin(2 * np.pi * 245 * x) + 0.7 * np.sin(2 * np.pi * 163 * x + 1.1)) * ramp * np.exp(-x / 0.014)
+    thump = sweep(150, 62, 0.085, 2.0) * np.minimum(1, x / 0.003) * np.exp(-x / 0.022)
+    snap = bandpass(own.standard_normal(n), 1800, 6500, 2) * np.minimum(1, x / 0.002) * np.exp(-x / 0.006)
+    tick = highpass(own.standard_normal(n), 2500) * np.minimum(1, x / 0.0005) * np.exp(-x / 0.0015)
+    body = bandpass(own.standard_normal(n), 330, 1400, 2) * ramp * np.exp(-x / 0.010)  # the crack of it, between
+    return fade(drive(mix(knock * 0.45, thump * 0.22, body * 1.6, snap * 2.4, tick * 0.9), 1.6), 0.0005, 0.015)
 
 
 def hit_weak():
@@ -404,7 +420,18 @@ SOUNDS = {
     "engine_loop": engine_loop,
 }
 
+# Recorded sounds (licensed from Envato: assets/sounds/SOURCES.md) have replaced these, so they are
+# not written here any more. Each is still made, and thrown away, so that the random numbers the
+# others draw stay as they were and every sound still written comes out exactly as before.
+RECORDED = {
+    "beam_loop", "beam_zap", "explosion", "overheat", "pickup", "raise", "lower", "scope",
+    "alarm_loop", "servo", "clamp", "power_down", "power_up", "beep", "door", "win", "portal",
+    "lab_loop", "engine_loop",
+}
+
 if __name__ == "__main__":
     for name, make in SOUNDS.items():
-        save(name, make())
+        x = make()
+        if name not in RECORDED:
+            save(name, x)
     print("SOUNDS DONE")

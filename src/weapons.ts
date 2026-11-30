@@ -9,7 +9,7 @@ import { isMobile } from '@dcl/sdk/platform'
 import { movePlayerTo } from '~system/RestrictedActions'
 import { CENTER } from './floor'
 import { levelY, isRing, R_WALL, floorsTurning } from './modules'
-import { bossZone, damageBoss, zoneDamage, isBossDown, isInvulnerable, HitZone, weakSpotIndex } from './boss'
+import { bossZone, damageBoss, zoneDamage, isBossDown, isInvulnerable, bossEvolution, HitZone, weakSpotIndex, carriedPlayer } from './boss'
 import { isLeader, myId, scenePlayers } from './sync'
 import { room } from './messages'
 import { WEAPONS, WEAPON_PICKUPS, WEAPON_HANDLING, SPECIAL, WeaponKind, WeaponSpec } from './config'
@@ -27,16 +27,13 @@ import { playSound, loopSound, varied, SoundName } from './sound'
 //   launcher       one slow, heavy charge per click
 //   beam cutter    a steady beam that does more the longer it stays on the arm
 //
-// Shooting mode. A gun is carried raised or lowered, and F switches between the two. Raised is
-// shooting mode: the camera is held in first person (the third person camera cannot aim: it keeps
-// the avatar in the middle of the view and tilts up only so far, and the arm is mostly overhead),
-// the gun is drawn in front of the camera, and the left mouse button fires. Lowered, the camera
-// is the player's own again (for climbing), the gun is back in the avatar's hand and does not fire.
-//
-// Aiming. In shooting mode, holding Shift brings the gun up to the middle of the screen, its
-// sights just under the crosshair, and shots stray less. (The right mouse button would be the
-// usual key, but the engine keeps it for locking the mouse and never tells a scene about it.)
-// Phones have no Shift, so they get an AIM button on screen: tap to aim, tap again to stop.
+// Shooting mode. A gun in the hand is raised: the camera is held in first person (the third
+// person camera cannot aim: it keeps the avatar in the middle of the view and tilts up only so
+// far, and the arm is mostly overhead), the gun is drawn in front of the camera, and the left
+// mouse button fires. Only running lowers it (holsterWhileRunning): the camera is the player's
+// own again until they slow down. There is no key to lower it, and no aiming down the sights:
+// shots go where the crosshair is, with the gun's own spread. (The aiming and scope code below is
+// still there, but never switched on.)
 //
 // The scope. Guns with a scope (the rifle, the launcher) go further: a moment after the gun comes
 // up, the view becomes the scope's. The gun is hidden, the HUD draws the eyepiece and reticle,
@@ -163,7 +160,7 @@ function buildPickups() {
       Tween.setMove(bob, Vector3.create(0, h.floatHeight - h.bob, 0), Vector3.create(0, h.floatHeight + h.bob, 0), h.bobTime * 1000, EasingFunction.EF_EASESINE)
       TweenSequence.create(bob, { sequence: [], loop: TweenLoop.TL_YOYO })
       const spin = engine.addEntity()
-      Transform.create(spin, { parent: bob, rotation: Quaternion.fromEulerDegrees(0, deg * 3, 0) })
+      Transform.create(spin, { parent: bob, rotation: Quaternion.fromEulerDegrees(0, deg * 3, 0), scale: Vector3.create(h.pickupScale, h.pickupScale, h.pickupScale) })
       Tween.setRotateContinuous(spin, Quaternion.fromEulerDegrees(0, 1, 0), h.spin)
       // the gun itself, muzzle a little up, turning about its own middle
       const tilt = Quaternion.fromEulerDegrees(-h.tilt, 0, 0)
@@ -187,7 +184,7 @@ function buildPickups() {
       Material.setPbrMaterial(ring, softGlow(spec.color, 3, 0.9, RING_TEX))
       // what E is pressed on: an unseen box round the floating gun
       const grab = engine.addEntity()
-      Transform.create(grab, { parent: root, position: Vector3.create(0, h.floatHeight, 0), scale: Vector3.create(1.1, 1.0, 1.1) })
+      Transform.create(grab, { parent: root, position: Vector3.create(0, h.floatHeight, 0), scale: Vector3.create(1.1 * h.pickupScale, 1.0 * h.pickupScale, 1.1 * h.pickupScale) })
       MeshCollider.setBox(grab, ColliderLayer.CL_POINTER)
       pointerEventsSystem.onPointerDown(
         { entity: grab, opts: { button: InputAction.IA_PRIMARY, hoverText: `Take the ${spec.name}`, maxDistance: h.takeDistance } },
@@ -263,9 +260,12 @@ let mine: Carried | undefined
 let view: Anim | undefined // this player's gun again, drawn in front of the camera in shooting mode
 let heat = 0
 let locked = false // overheated: no firing until it has cooled
+let shotTimes: number[] = [] // guns that overheat on a count of shots (the launcher): when the recent ones were fired
+let lockUntil = 0 // ...and when one that has overheated is usable again (seconds, Date.now() / 1000)
 let wait = 0 // seconds until the next shot is allowed
 let onTarget = 0 // beam: seconds it has stayed on the arm
 let announceIn = 0
+let wasInFist = false
 
 /** The gun this player is carrying, if any. */
 export function heldWeapon(): WeaponKind | undefined {
@@ -281,6 +281,7 @@ function equip(kind: WeaponKind) {
   view = gunModel(kind, { parent: engine.CameraEntity, position: Vector3.create(x, y, z) })
   heat = 0
   locked = false
+  shotTimes = []
   onTarget = 0
   announceIn = 0
   setRaised(true)
@@ -299,6 +300,7 @@ export function dropWeapon() {
   takenFrom = undefined
   heat = 0
   locked = false
+  shotTimes = []
   void room.send('gun', { k: -1 }) // tell the others this hand is empty now
 }
 
@@ -380,6 +382,203 @@ let lastY: number | undefined
 // Scoping needs a steady footing: while the player is walking or running the scope stays down
 // (the gun can still be aimed), and it only comes up once they have stood still for a moment.
 let pace = 0 // how fast the player is moving across the ground (metres a second, smoothed)
+
+// The gun in front of the camera moves as a whole (the models have no clips for these), on top
+// of wherever it sits: the launcher's reload, and any gun overheating.
+// Reload: after the shot's kick it dips and tips down and to the side, a rocket clunks in, and it
+// swings back up as it is ready.
+// Overheating: as it gets hot the barrel glows, dull red and then orange, and it trembles near the
+// top. When it locks it jolts and rattles, then is held down and turned away on its side, venting
+// steam, glowing white-hot and fading as it cools; when it can fire again it swings back up.
+let motionBase: { entity: Entity; pos: Vector3; rot: Quaternion } | undefined
+let reloadWas = 0
+let lockedFor = 0 // seconds since it overheated, while it stays locked
+let wasLocked = false
+let vent = 0 // how far into the venting pose it is, 0 to 1 (eases in and out)
+let fxTime = 0
+const smooth = (x: number) => {
+  const c = Math.min(1, Math.max(0, x))
+  return c * c * (3 - 2 * c)
+}
+
+function viewMotion(dt: number) {
+  fxTime += dt
+  if (!mine || !view) return
+  if (motionBase && motionBase.entity !== view.entity) motionBase = undefined // a different gun now
+  const spec = WEAPONS[mine.kind]
+  if (!raised) {
+    // put away: back where it sits, ready for when it comes up again
+    if (motionBase) {
+      const t = Transform.getMutable(view.entity)
+      t.position = motionBase.pos
+      t.rotation = motionBase.rot
+      motionBase = undefined
+    }
+    vent = 0
+    wasLocked = locked
+    return
+  }
+  // ---- the reload (the launcher)
+  const r = spec.mode === 'rocket' && wait > 0.05 ? 1 - Math.min(1, wait / spec.interval) : 1 // 0 just fired .. 1 ready
+  // down quickly after the kick, held while it loads, back up for the end
+  const f = locked ? 0 : r < 0.12 ? 0 : r < 0.32 ? smooth((r - 0.12) / 0.2) : r < 0.74 ? 1 : smooth((1 - r) / 0.26)
+  if (reloadWas < 0.5 && r >= 0.5 && r < 1 && !locked) playSound('clamp', { volume: 0.55, pitch: 1.35 })
+  if (reloadWas < 0.86 && r >= 0.86 && r < 1 && !locked) playSound('raise', { volume: 0.5, pitch: 0.85 })
+  reloadWas = r
+  // ---- overheating
+  if (locked && !wasLocked) {
+    lockedFor = 0
+    playSound('lower', { volume: 0.6, pitch: 0.75 }) // it clanks down
+  }
+  if (!locked && wasLocked) playSound('raise', { volume: 0.55, pitch: 1.15 }) // cool again, back up
+  wasLocked = locked
+  lockedFor = locked ? lockedFor + dt : 0
+  vent = locked ? Math.min(1, vent + dt * 3.2) : Math.max(0, vent - dt * 2.6)
+  const v = smooth(vent)
+  const jolt = locked ? Math.max(0, 1 - lockedFor / 0.22) : 0 // the kick as it locks
+  const rattle = locked ? Math.max(0, 1 - lockedFor / 0.9) : 0 // then a rattle that dies away
+  const tremble = !locked && heat > 0.8 ? Math.min(1, (heat - 0.8) / 0.2) : 0 // nearly there
+  const shake = rattle + tremble * 0.3
+  const sx = shake * (Math.sin(fxTime * 53) * 0.006 + Math.sin(fxTime * 91) * 0.004)
+  const sy = shake * (Math.sin(fxTime * 67) * 0.006 + Math.sin(fxTime * 113) * 0.003)
+  const sr = shake * Math.sin(fxTime * 79) * 2.5
+  heatGlow(spec, view.entity)
+  steamFrom(spec, view.entity, dt)
+  // ---- the two together, on top of where it sits
+  const moving = f > 0 || v > 0.001 || shake > 0.001 || jolt > 0
+  if (moving && !motionBase) {
+    const t = Transform.get(view.entity)
+    motionBase = { entity: view.entity, pos: Vector3.clone(t.position), rot: Quaternion.create(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w) }
+  }
+  if (!motionBase) return
+  const t = Transform.getMutable(view.entity)
+  t.position = Vector3.add(motionBase.pos, Vector3.create(0.03 * f + 0.05 * v + sx, -0.1 * f - 0.13 * v + sy + 0.02 * jolt, -0.06 * f - 0.05 * v - 0.03 * jolt))
+  const reloadTurn = Quaternion.fromEulerDegrees(30 * f, 8 * f, -14 * f)
+  // held down and away on its side, muzzle tipped up to let the heat out
+  const ventTurn = Quaternion.fromEulerDegrees(-16 * v - 14 * jolt, -14 * v, 38 * v + sr)
+  t.rotation = Quaternion.multiply(motionBase.rot, Quaternion.multiply(reloadTurn, ventTurn))
+  if (!moving) motionBase = undefined // back where it was: let it go
+}
+
+// The glow of a hot barrel: a soft light along it and a brighter spot at the muzzle, children of
+// the gun in front of the camera so they move with it.
+type Glow = { owner: Entity; barrel: Entity; tip: Entity; shown: string }
+let hotGlow: Glow | undefined
+const HOT_COLD: [number, number, number] = [0.75, 0.1, 0.02] // dull red
+const HOT_MID: [number, number, number] = [1, 0.42, 0.06] // orange
+const HOT_WHITE: [number, number, number] = [1, 0.85, 0.6] // white-hot
+function heatGlow(spec: WeaponSpec, owner: Entity) {
+  if (hotGlow && hotGlow.owner !== owner) dropGlow()
+  if (!hotGlow) {
+    const barrel = engine.addEntity()
+    const tip = engine.addEntity()
+    for (const e of [barrel, tip]) {
+      Transform.create(e, { parent: owner, scale: Vector3.Zero() })
+      MeshRenderer.setPlane(e)
+      Billboard.create(e, { billboardMode: BillboardMode.BM_ALL })
+    }
+    hotGlow = { owner, barrel, tip, shown: '' }
+  }
+  // how hot it looks: from just over half heat up; once locked, white-hot fading as it cools
+  const g = locked ? Math.max(0.3, Math.min(1, heat)) * (0.88 + 0.12 * Math.sin(fxTime * 9)) : smooth((heat - 0.5) / 0.5)
+  const mid = (a: number, b: number, k: number) => a + (b - a) * k
+  const col: [number, number, number] = locked
+    ? [0, 1, 2].map((i) => mid(HOT_MID[i], HOT_WHITE[i], Math.min(1, heat))) as [number, number, number]
+    : [0, 1, 2].map((i) => mid(HOT_COLD[i], HOT_MID[i], g)) as [number, number, number]
+  const [my, mz] = spec.middle
+  const [ty, tz] = spec.muzzle
+  const length = Math.max(0.12, Math.hypot(ty - my, tz - mz))
+  const size = g < 0.02 ? 0 : 1
+  Transform.getMutable(hotGlow.barrel).position = Vector3.create(0, (my + ty) / 2, (mz + tz) / 2)
+  Transform.getMutable(hotGlow.barrel).scale = Vector3.scale(Vector3.One(), size * length * (0.9 + 0.5 * g))
+  Transform.getMutable(hotGlow.tip).position = Vector3.create(0, ty, tz)
+  Transform.getMutable(hotGlow.tip).scale = Vector3.scale(Vector3.One(), size * (0.07 + 0.09 * g))
+  // the material only when the look has really changed (a few steps of brightness and colour)
+  const key = `${Math.round(g * 12)}:${locked ? 1 : 0}:${Math.round(heat * 6)}`
+  if (key === hotGlow.shown || size === 0) return
+  hotGlow.shown = key
+  Material.setPbrMaterial(hotGlow.barrel, softGlow(col, 1.5 + 4 * g, 0.25 + 0.45 * g, GLOW_TEX))
+  Material.setPbrMaterial(hotGlow.tip, softGlow(col, 3 + 6 * g, 0.5 + 0.4 * g, GLOW_TEX))
+}
+
+function dropGlow() {
+  if (!hotGlow) return
+  engine.removeEntity(hotGlow.barrel)
+  engine.removeEntity(hotGlow.tip)
+  hotGlow = undefined
+}
+
+// Steam off an overheated gun: soft puffs from the muzzle that rise, swell and thin away. They
+// are left in the world where they came out (so they trail behind as the player moves).
+type Puff = { entity: Entity; at: Vector3; vel: Vector3; age: number; life: number; size: number }
+const puffs: Puff[] = []
+const sparePuffs: Entity[] = []
+const MAX_PUFFS = 22
+let steamIn = 0
+function steamFrom(spec: WeaponSpec, owner: Entity, dt: number) {
+  steamIn -= dt
+  // thick as it locks, thinning as it cools; a wisp now and then when it is nearly overheating
+  const every = locked ? (lockedFor < 1.2 ? 0.06 : 0.14 + 0.2 * (1 - Math.min(1, heat))) : heat > 0.85 ? 0.3 : 0
+  if (every <= 0 || steamIn > 0 || puffs.length >= MAX_PUFFS) return
+  steamIn = every
+  const cam = Transform.getOrNull(engine.CameraEntity)
+  const gun = Transform.getOrNull(owner)
+  if (!cam || !gun || gun.scale.x === 0) return
+  // the muzzle in the world: through the gun's place and turn in front of the camera
+  const local = Vector3.add(gun.position, Vector3.rotate(Vector3.create(0, spec.muzzle[0], spec.muzzle[1]), gun.rotation))
+  const at = Vector3.add(cam.position, Vector3.rotate(local, cam.rotation))
+  const forward = Vector3.rotate(Vector3.Forward(), cam.rotation)
+  const jitter = () => (Math.random() - 0.5) * 0.04
+  const entity = sparePuffs.pop() ?? engine.addEntity()
+  Transform.createOrReplace(entity, { position: at, scale: Vector3.Zero() })
+  MeshRenderer.setPlane(entity)
+  Billboard.createOrReplace(entity, { billboardMode: BillboardMode.BM_ALL })
+  if (!Material.has(entity)) {
+    Material.setPbrMaterial(entity, {
+      texture: GLOW_TEX,
+      albedoColor: Color4.create(0.86, 0.86, 0.9, 0.32),
+      emissiveColor: Color3.create(0.5, 0.5, 0.55),
+      emissiveIntensity: 0.25,
+      emissiveTexture: GLOW_TEX,
+      metallic: 0,
+      roughness: 1,
+      castShadows: false,
+      transparencyMode: MaterialTransparencyMode.MTM_ALPHA_BLEND
+    })
+  }
+  const loud = locked ? 1 : 0.5
+  puffs.push({
+    entity,
+    at: Vector3.create(at.x + jitter(), at.y + jitter(), at.z + jitter()),
+    vel: Vector3.create(forward.x * 0.25 + jitter() * 6, 0.55 + Math.random() * 0.45, forward.z * 0.25 + jitter() * 6),
+    age: 0,
+    life: 0.9 + Math.random() * 0.7,
+    size: (0.22 + Math.random() * 0.18) * loud
+  })
+}
+
+/** Every frame, gun or no gun: the puffs already out carry on rising and thinning. */
+function steamStep(dt: number) {
+  for (let i = puffs.length - 1; i >= 0; i--) {
+    const p = puffs[i]
+    p.age += dt
+    const k = p.age / p.life
+    if (k >= 1) {
+      Transform.getMutable(p.entity).scale = Vector3.Zero()
+      sparePuffs.push(p.entity)
+      puffs.splice(i, 1)
+      continue
+    }
+    p.at = Vector3.add(p.at, Vector3.scale(p.vel, dt))
+    p.vel = Vector3.create(p.vel.x * (1 - dt * 1.5), p.vel.y * (1 - dt * 0.4), p.vel.z * (1 - dt * 1.5)) // slows as it spreads
+    // swells as it rises, then thins to nothing
+    const s = p.size * (0.25 + 0.75 * smooth(k * 2)) * (1 - smooth((k - 0.6) / 0.4))
+    const t = Transform.getMutable(p.entity)
+    t.position = p.at
+    t.scale = Vector3.create(s, s, s)
+  }
+  if (!mine || !view) dropGlow() // the gun is gone: its glow goes with it
+}
 
 // Running holsters the gun: faster than WEAPON_HANDLING.holsterSpeed and it goes down (out of
 // shooting mode); once they have slowed under unholsterSpeed for a moment it comes back up by
@@ -554,7 +753,7 @@ function followSystem() {
   for (const [id, c] of theirs) {
     const at = where.get(id)
     const t = Transform.getMutable(c.holder)
-    if (!at) {
+    if (!at || id === carriedPlayer()) { // out of sight, or in the arm's fist
       t.scale = Vector3.Zero()
       continue
     }
@@ -718,7 +917,12 @@ let hitDamage = 0 // the damage of the hits landing now, added up while they kee
 /** For the HUD: the gun in hand, whether it is raised and aimed, how hot it is, and how long ago a shot last landed on the arm. */
 export function weaponHud() {
   const spec = mine ? WEAPONS[mine.kind] : undefined
-  return { spec, heat, locked, hitAge, hitZone, hitDamage, hitImmune, raised, aiming, scoped: scoped !== undefined, scopeBlocked: aiming && !!spec?.scope && !steady, ramp: spec?.mode === 'beam' ? beamBoost(spec) : 1 }
+  // the launcher between rockets: how much of its reload is still to go (0 when ready)
+  const reload = spec?.mode === 'rocket' && wait > 0.05 ? Math.min(1, wait / spec.interval) : 0
+  // a gun that overheats on a count: seconds until it can fire again, and how many recent shots count against it
+  const lockLeft = spec?.overheat && locked ? Math.max(0, lockUntil - Date.now() / 1000) : 0
+  const hot = spec?.overheat && !locked ? shotTimes.length : 0
+  return { spec, heat, locked, lockLeft, hot, reload, hitAge, hitZone, hitDamage, hitImmune, raised, aiming, scoped: scoped !== undefined, scopeBlocked: aiming && !!spec?.scope && !steady, ramp: spec?.mode === 'beam' ? beamBoost(spec) : 1 }
 }
 
 function beamBoost(spec: WeaponSpec) {
@@ -821,7 +1025,8 @@ function landed(zone: HitZone | undefined, damage: number, spot?: number) {
     return
   }
   const dealt = zoneDamage(zone, damage)
-  hitDamage = fresh ? hitDamage + dealt : dealt
+  const through = dealt * (1 - bossEvolution().armour) // what gets past its armour (the server takes the armour off itself)
+  hitDamage = fresh ? hitDamage + through : through
   reportDamage(dealt)
   if (zone === 'weak' && spot !== undefined && !isBossDown()) spotPending.set(spot, (spotPending.get(spot) ?? 0) + dealt)
 }
@@ -887,12 +1092,19 @@ function weaponSystem(dt: number) {
     if (mine) void room.send('gun', { k: KINDS.indexOf(mine.kind) })
   }
   loopSound('beam_loop', clock - beamHeard < 0.22) // the beam's buzz, for as long as it keeps firing
+  steamStep(dt)
   if (!mine) return
-  if (inputSystem.isTriggered(InputAction.IA_SECONDARY, PointerEventType.PET_DOWN)) {
-    holstered = false // the player's own choice
-    setRaised(!raised)
+  // in the arm's fist: no gun to be seen (neither in front of the camera nor on the avatar), and no shooting
+  const inFist = carriedPlayer() === myId()
+  if (inFist !== wasInFist) {
+    wasInFist = inFist
+    if (view) Transform.getMutable(view.entity).scale = inFist || !raised ? Vector3.Zero() : Vector3.One()
+    Transform.getMutable(mine.anim.entity).scale = inFist || raised ? Vector3.Zero() : Vector3.One()
   }
-  setAiming(raised && (aimLatch || inputSystem.isPressed(InputAction.IA_MODIFIER)))
+  if (inFist) return
+  // A gun in the hand is always up and ready (only running puts it away for a moment), and there
+  // is no aiming down the sights: shots go where the crosshair is, with the gun's own spread.
+  setAiming(false)
   const spec = WEAPONS[mine.kind]
   // a scoped gun: once it is up, the view goes to the scope
   const me = Transform.getOrNull(engine.PlayerEntity)
@@ -906,6 +1118,7 @@ function weaponSystem(dt: number) {
     stillFor = pace > WEAPON_HANDLING.scopeStillSpeed ? 0 : stillFor + dt
   }
   holsterWhileRunning(dt)
+  viewMotion(dt)
   aimFor = aiming ? aimFor + dt : 0
   steady = !WEAPON_HANDLING.scopeNeedsStill || stillFor >= WEAPON_HANDLING.scopeSettle
   setScoped(aiming && !!spec.scope && aimFor >= WEAPON_HANDLING.aimTime && steady)
@@ -914,10 +1127,31 @@ function weaponSystem(dt: number) {
   const clicked = inputSystem.isTriggered(InputAction.IA_POINTER, PointerEventType.PET_DOWN) || touchFireDown
   touchFireDown = false
   const wants = raised && (spec.mode === 'auto' || spec.mode === 'beam' ? held : clicked)
-  if (locked && heat <= 0.35) locked = false
+  const count = spec.overheat
+  const nowS = Date.now() / 1000
+  if (count) {
+    // counted, not heated: the shots still inside the window, or while locked, the time left
+    shotTimes = shotTimes.filter((t) => nowS - t < count.within)
+    heat = locked ? Math.max(0, (lockUntil - nowS) / count.lockFor) : shotTimes.length / count.shots
+    if (locked && nowS >= lockUntil) {
+      locked = false
+      heat = 0
+    }
+  } else if (locked && heat <= 0.35) locked = false
   if (wants && !locked && wait <= 0) {
     fire(mine.kind, spec)
     wait = Math.max(wait, -dt) + spec.interval // keeps its rate whatever the frame rate
+    if (count) {
+      shotTimes.push(nowS)
+      if (shotTimes.length >= count.shots) {
+        shotTimes = []
+        locked = true
+        lockUntil = nowS + count.lockFor
+        heat = 1
+        playSound('overheat')
+      }
+      return
+    }
     heat += spec.mode === 'beam' ? spec.heat * spec.interval : spec.heat
     if (heat >= 1) {
       heat = 1
@@ -925,7 +1159,7 @@ function weaponSystem(dt: number) {
       playSound('overheat')
     }
   } else if (!wants || locked) {
-    heat = Math.max(0, heat - spec.cooling * dt)
+    if (!count) heat = Math.max(0, heat - spec.cooling * dt)
     if (spec.mode === 'beam') onTarget = 0
     if (view && view.clip === 'fire' && loops(mine.kind)) play(view, 'idle', 0) // trigger let go: the rifle and the beam stop at once
   }

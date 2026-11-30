@@ -2,14 +2,14 @@ import ReactEcs, { ReactEcsRenderer, UiEntity, ScreenInsetArea, InteractableArea
 import { Color4 } from '@dcl/sdk/math'
 import { getPlayer } from '@dcl/sdk/players'
 import { isMobile } from '@dcl/sdk/platform'
-import { bossHealth, isBossDown, isHuntingMe, grabCountdown, GRAB_REACH_TIME, bossVictim, isSpinning, isInvulnerable, specialAttack, weakSpotsOnline } from './boss'
+import { bossHealth, isBossDown, isHuntingMe, isOnTakenPiece, grabCountdown, GRAB_REACH_TIME, bossVictim, isSpinning, isInvulnerable, specialAttack, weakSpotsOnline, bossEvolution } from './boss'
 import { sincePortal } from './respawn'
 import { roundHud, escapedIds } from './round'
 import { serverAlive } from './clock'
 import { myId, scenePlayers } from './sync'
-import { weaponHud, toggleAim, toggleShootingMode, setTouchFire } from './weapons'
+import { weaponHud, setTouchFire } from './weapons'
 import { rampDistance } from './extraction'
-import { isTopSealed, sinceTopSealBlocked, floorsTurning } from './modules'
+import { isTopSealed, sinceTopSealBlocked, floorsTurning, sealedFrom } from './modules'
 import { jumpPadHud, throwJumpPad } from './jumppad'
 import { HUD, ROUND } from './config'
 
@@ -36,16 +36,22 @@ import { HUD, ROUND } from './config'
 // cover its minimap or chat; the crosshair, the scope and the red edges use the whole screen.
 // ============================================================================================
 
-// The HUD is laid out on a virtual screen. Desktop: 1920 x 1080. Phones are wider than 16:9, and
-// on them the SDK swaps any 16:9 size for its own 1600 x 720, which would draw the phone layout
-// half as big again as it was laid out for, so phones get a phone-shaped 2400 x 1080 instead: the
-// same height to lay out in, more width. The renderer reads these every frame, and whether this
-// is a phone is only known a moment after the scene starts, so they are worked out as read.
+// The HUD is laid out for a 1920 x 1080 screen (phones: a phone-shaped 2400 x 1080). It is
+// drawn on a virtual screen HUD_SCALE times bigger, which shows all of it at 1 / HUD_SCALE of the
+// size: everything pinned to an edge stays at its edge, and the full-screen pages (the lab, the
+// results, the warnings) are laid out on a 1920 x 1080 stage kept in the middle (stage()).
+// Phones: the SDK swaps any 16:9 size for its own 1600 x 720, which would draw the phone layout
+// half as big again as it was laid out for, so phones get their own shape, which it leaves alone.
+// The renderer reads these every frame, and whether this is a phone is only known a moment after
+// the scene starts, so they are worked out as read.
+const HUD_SCALE = 4 / 3 // drawn at 75%
 const SCREEN = {
   get virtualWidth() {
-    return isMobile() ? 2400 : 1920
+    return Math.round((isMobile() ? 2400 : 1920) * HUD_SCALE)
   },
-  virtualHeight: 1080
+  get virtualHeight() {
+    return Math.round(1080 * HUD_SCALE)
+  }
 }
 
 export function setupUi() {
@@ -151,6 +157,21 @@ function full(children: any) {
   return <UiEntity uiTransform={{ positionType: 'absolute', position: { top: 0, left: 0 }, width: '100%', height: '100%' }}>{children}</UiEntity>
 }
 
+/**
+ * A full-screen page laid out on a 1920 x 1080 stage (2400 wide on phones), in the middle of the
+ * screen. The first `back` children are its backdrop (shade, vignette, frame, hazard bars): those
+ * cover the whole screen.
+ */
+function stage(children: any, back = 0) {
+  const all = Array.isArray(children) ? children : [children]
+  return full([
+    ...all.slice(0, back),
+    <UiEntity key="stage" uiTransform={{ positionType: 'absolute', position: { top: 0, left: 0 }, width: '100%', height: '100%', justifyContent: 'center', alignItems: 'center' }}>
+      <UiEntity uiTransform={{ width: isMobile() ? 2400 : 1920, height: 1080 }}>{all.slice(back)}</UiEntity>
+    </UiEntity>
+  ])
+}
+
 /** Seconds as m:ss. */
 function clock(seconds: number) {
   const s = Math.max(0, Math.ceil(seconds))
@@ -230,6 +251,7 @@ function armPanel(share: number) {
             <UiEntity uiTransform={{ flexDirection: 'row', alignItems: 'center' }}>
               {T('CONTAINMENT ARM', 34, INK, { font: 'display', w: 290 })}
               {round.phase === 'fight' ? (isSpinning() ? Chip('OVERLOAD', HAZARD, true, 14) : hunted ? Chip('LOCKED ON YOU', RED, true, 14) : T('HUNTING', 14, RED_SOFT, { font: 'mono', w: 120 })) : null}
+              {round.phase === 'fight' && bossEvolution().stage >= 2 && bossEvolution().armour > 0.01 ? <UiEntity uiTransform={{ margin: { left: 8 } }}>{Chip(`ARMOUR ${Math.round(bossEvolution().armour * 100)}%`, AMBER, false, 14)}</UiEntity> : null}
             </UiEntity>
             {T(`${weakSpotsOnline().on}/${weakSpotsOnline().of} WEAK SPOTS · ${players} SUBJECT${players === 1 ? '' : 'S'}`, 15, SOFT, { font: 'mono', align: 'middle-right', w: 420 })}
           </UiEntity>
@@ -300,7 +322,7 @@ function objectivePanel() {
       {T(armed ? 'DESTROY THE ARM' : 'FIND A WEAPON', 46, INK, { font: 'display', h: 56 })}
       <UiEntity
         uiTransform={{ width: 372, height: 52 }}
-        uiText={{ value: armed ? 'Weak spots glow red. Hit them while the hand reaches for someone.' : 'Guns float on the catwalks. Walk up to one and press E.', fontSize: 18, color: SOFT, textAlign: 'top-left', textWrap: 'wrap' }}
+        uiText={{ value: armed ? 'Weak spots glow red. Hit them while the hand reaches for someone.' : 'Guns float on the catwalks. Run through one to take it.', fontSize: 18, color: SOFT, textAlign: 'top-left', textWrap: 'wrap' }}
       />
       <UiEntity uiTransform={{ width: 372, height: 1, margin: { top: 8, bottom: 8 } }} uiBackground={{ color: TRACK }} />
       {steps.map((s, i) => (
@@ -352,9 +374,13 @@ function gunPanel(compact = false) {
   const [r, g, b] = w.spec.color
   const gun = Color4.create(r, g, b, 1)
   const kind = w.spec.model.split('gun_')[1]?.split('.')[0] ?? 'rifle'
-  const label = !w.raised ? 'LOWERED' : w.locked ? 'OVERHEATED · COOLING' : w.spec.mode === 'beam' && w.ramp > 1.05 ? `BEAM ×${w.ramp.toFixed(1)}` : `${w.spec.mode.toUpperCase()} · ${w.spec.damage * (w.spec.pellets || 1)} DMG`
+  const label = !w.raised ? 'LOWERED' : w.locked ? 'OVERHEATED · COOLING' : w.reload > 0 ? 'RELOADING' : w.spec.mode === 'beam' && w.ramp > 1.05 ? `BEAM ×${w.ramp.toFixed(1)}` : `${w.spec.mode.toUpperCase()} · ${w.spec.damage * (w.spec.pellets || 1)} DMG`
   const labelColor = !w.raised ? MUTED : w.locked ? AMBER : gun
-  const heatCells = Math.round(Math.min(1, w.heat) * 20)
+  // the launcher has no heat: its bar fills as it reloads instead, and once it overheats, empties as it cools
+  const counted = !!w.spec.overheat
+  const heatCells = w.locked && counted ? Math.round(Math.min(1, w.heat) * 20) : w.spec.mode === 'rocket' ? Math.round((1 - w.reload) * 20) : Math.round(Math.min(1, w.heat) * 20)
+  // one more rocket would overheat it
+  const nearlyHot = counted && !w.locked && w.hot >= (w.spec.overheat?.shots ?? 99) - 1
   if (compact || !w.raised) {
     return (
       <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 48, bottom: 44 }, width: 440, height: 80, padding: { left: 22, right: 22 }, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderWidth: 1, borderColor: EDGE }} uiBackground={{ color: PANEL }}>
@@ -362,7 +388,7 @@ function gunPanel(compact = false) {
           {T(label, 12, labelColor, { font: 'mono' })}
           {T(w.spec.name.toUpperCase(), 34, SOFT, { font: 'display', h: 38 })}
         </UiEntity>
-        {Key('F', 'Shooting mode')}
+        {!w.raised ? T('RUNNING · SLOW DOWN TO SHOOT', 12, MUTED, { font: 'mono', w: 190, align: 'middle-right' }) : null}
       </UiEntity>
     )
   }
@@ -377,13 +403,12 @@ function gunPanel(compact = false) {
         <UiEntity uiTransform={{ width: 150, height: 52 }} uiBackground={{ texture: { src: `${TEX}gun_${kind}.png` }, textureMode: 'stretch', color: gun }} />
       </UiEntity>
       <UiEntity uiTransform={{ width: 396, flexDirection: 'row', justifyContent: 'space-between', margin: { top: 10 } }}>
-        {T('HEAT', 12, w.locked ? AMBER : MUTED, { font: 'mono' })}
-        {T(`${Math.round(Math.min(1, w.heat) * 100)}%`, 12, w.locked ? AMBER : MUTED, { font: 'mono', align: 'middle-right' })}
+        {T(w.spec.mode === 'rocket' ? (w.locked ? 'COOLING' : nearlyHot ? 'RELOAD · NEXT SHOT OVERHEATS' : 'RELOAD') : 'HEAT', 12, w.locked || nearlyHot ? AMBER : MUTED, { font: 'mono', w: 300 })}
+        {T(w.locked && counted ? `${w.lockLeft.toFixed(1)} S` : w.spec.mode === 'rocket' ? (w.reload > 0 ? `${(w.reload * w.spec.interval).toFixed(1)} S` : 'READY') : `${Math.round(Math.min(1, w.heat) * 100)}%`, 12, w.locked ? AMBER : MUTED, { font: 'mono', align: 'middle-right' })}
       </UiEntity>
-      <UiEntity uiTransform={{ margin: { top: 4 } }}>{Segments(20, w.locked ? 20 : heatCells, w.locked ? AMBER : gun, 396, 12, 3, TRACK)}</UiEntity>
+      <UiEntity uiTransform={{ margin: { top: 4 } }}>{Segments(20, w.locked && !counted ? 20 : heatCells, w.locked ? AMBER : gun, 396, 12, 3, TRACK)}</UiEntity>
       <UiEntity uiTransform={{ flexDirection: 'row', margin: { top: 12 } }}>
-        {Key('SHIFT', w.spec.scope ? 'Scope' : 'Aim')}
-        {Key('F', 'Lower')}
+        {Key('CLICK', 'Fire')}
       </UiEntity>
     </UiEntity>
   )
@@ -407,7 +432,7 @@ function padPanel() {
         {T('JUMP PAD', 22, p.charges > 0 ? PAD_COLOR : MUTED, { font: 'display', w: 130 })}
         {pips}
       </UiEntity>
-      {p.nowhere ? T('NO FLOOR THERE', 13, AMBER, { font: 'mono', align: 'middle-right', w: 150 }) : Key('1', 'Throw')}
+      {p.nowhere ? T('NO FLOOR THERE', 13, AMBER, { font: 'mono', align: 'middle-right', w: 150 }) : Key('F', 'Throw')}
     </UiEntity>
   )
 }
@@ -435,7 +460,7 @@ function crosshair(scale = 1, mobile = false) {
         ) : null}
         {showNumber ? (
           <UiEntity uiTransform={{ positionType: 'absolute', position: { left: box + 10 * scale, top: -30 * scale }, flexDirection: 'column' }}>
-            {T(w.hitImmune ? 'IMMUNE' : `+${Math.round(w.hitDamage)}`, 44 * scale, zone, { font: 'display', w: 200 * scale })}
+            {T(w.hitImmune ? 'IMMUNE' : `-${Math.round(w.hitDamage)}`, 44 * scale, zone, { font: 'display', w: 200 * scale })}
             {w.hitImmune ? T('OVERLOADING', 13 * scale, MUTED, { font: 'mono', w: 200 * scale }) : w.hitZone === 'weak' ? T('WEAK SPOT', 13 * scale, RED_SOFT, { font: 'mono', w: 200 * scale }) : null}
           </UiEntity>
         ) : null}
@@ -454,20 +479,21 @@ function huntedOverlay(mobile: boolean) {
   if (left === undefined) return null
   const k = Math.max(0, Math.min(16, Math.round((left / GRAB_REACH_TIME) * 16)))
   const ring = mobile ? 150 : 200
-  return full([
+  const piece = isOnTakenPiece() // it is after the platform under them, not them
+  return stage([
     <UiEntity key="v" uiTransform={{ positionType: 'absolute', position: { top: 0, left: 0 }, width: '100%', height: '100%' }} uiBackground={{ texture: { src: `${TEX}vignette.png` }, textureMode: 'stretch' }} />,
     <UiEntity key="f" uiTransform={{ positionType: 'absolute', position: { top: 22, left: 22, right: 22, bottom: 22 }, borderWidth: 3, borderColor: rgba('#FF4A33', 0.85) }} />,
     <UiEntity key="m" uiTransform={{ positionType: 'absolute', position: { top: mobile ? 200 : 250, left: 0 }, width: '100%', flexDirection: 'column', alignItems: 'center' }}>
-      {T('THE HAND IS REACHING FOR YOU', mobile ? 30 : 18, RED_SOFT, { font: 'mono', align: 'middle-center', w: 1200 })}
+      {T(piece ? 'THE HAND IS TAKING YOUR PLATFORM' : 'THE HAND IS REACHING FOR YOU', mobile ? 30 : 18, RED_SOFT, { font: 'mono', align: 'middle-center', w: 1200 })}
       {T('MOVE', mobile ? 150 : 120, RED, { font: 'display', align: 'middle-center', w: 1200, h: mobile ? 170 : 130 })}
     </UiEntity>,
     <UiEntity key="r" uiTransform={{ positionType: 'absolute', position: { top: 0, left: 0 }, width: '100%', height: '100%', justifyContent: 'center', alignItems: 'center' }}>
       <UiEntity uiTransform={{ width: ring, height: ring }} uiBackground={{ texture: { src: `${TEX}ring_${String(k).padStart(2, '0')}.png` }, textureMode: 'stretch', color: RED }} />
     </UiEntity>,
     <UiEntity key="t" uiTransform={{ positionType: 'absolute', position: { top: mobile ? 700 : 660, left: 0 }, width: '100%', justifyContent: 'center' }}>
-      {T(left > 0 ? `GRAB IN ${left.toFixed(1)} S · GET OUT OF THE LIGHT` : 'GRABBED', mobile ? 30 : 16, PALE_RED, { font: 'mono', align: 'middle-center', w: 1200 })}
+      {T(piece ? (left > 0 ? `GRAB IN ${left.toFixed(1)} S · GET OFF IT` : 'IT GOES IN THE PORTAL · JUMP CLEAR') : left > 0 ? `GRAB IN ${left.toFixed(1)} S · GET OUT OF THE LIGHT` : 'GRABBED', mobile ? 30 : 16, PALE_RED, { font: 'mono', align: 'middle-center', w: 1200 })}
     </UiEntity>
-  ])
+  ], 2)
 }
 
 function hazardBar(top: boolean) {
@@ -506,11 +532,15 @@ function alerts(mobile: boolean) {
         }
       : sincePortal() < 4
         ? { over: 'THE PORTAL TOOK YOUR GUN', big: 'BACK TO THE LAB', color: rgba('#9D80FF') }
-        : isTopSealed() && sinceTopSealBlocked() < 2.5
-          ? { over: 'THE TOP DECK OPENS WHEN THE ARM IS DESTROYED', big: 'SEALED', color: RED }
-          : undefined
+        : round.phase === 'fight' && bossEvolution().since < 4 && bossEvolution().stage >= 1
+          ? bossEvolution().stage >= 2
+            ? { over: 'IT HAS HEALED ITSELF · FLOORS UP TO 15 ARE OPEN', big: 'THE ARM REPAIRS ITSELF', color: AMBER }
+            : { over: 'A SECOND ARM TEARS OUT OF THE TURRET · FLOORS UP TO 11 ARE OPEN', big: 'THE ARM IS EVOLVING', color: RED }
+          : isTopSealed() && sinceTopSealBlocked() < 2.5
+            ? { over: (sealedFrom() ?? 0) >= 17 ? 'THE TOP DECK OPENS WHEN THE ARM IS DESTROYED' : 'HIGHER FLOORS OPEN AS THE ARM WEAKENS', big: 'SEALED', color: RED }
+            : undefined
   if (!lines) return null
-  return full(
+  return stage(
     <UiEntity uiTransform={{ positionType: 'absolute', position: { top: mobile ? 200 : 250, left: 0 }, width: '100%', flexDirection: 'column', alignItems: 'center' }}>
       {T(lines.over, mobile ? 30 : 18, lines.color, { font: 'mono', align: 'middle-center', w: 1400 })}
       {T(lines.big, mobile ? 110 : 90, lines.color, { font: 'display', align: 'middle-center', w: 1800, h: mobile ? 124 : 100 })}
@@ -527,7 +557,7 @@ function labScreen(mobile: boolean) {
   const lit = opensIn === undefined ? 0 : Math.max(0, Math.min(8, Math.ceil((opensIn / ROUND.countdown) * 8)))
   const big = !awake ? 'WAKING THE SERVER' : opensIn === undefined ? 'STAND BY' : String(Math.ceil(opensIn))
   const over = !awake ? 'THE LAB IS POWERING UP' : 'BLAST DOOR OPENS IN'
-  return full([
+  return stage([
     <UiEntity key="s" uiTransform={{ positionType: 'absolute', position: { top: 0, left: 0 }, width: '100%', height: '100%' }} uiBackground={{ color: rgba('#06090D', 0.62) }} />,
     <UiEntity key="h1" uiTransform={LAYER}>{hazardBar(true)}</UiEntity>,
     <UiEntity key="h2" uiTransform={LAYER}>{hazardBar(false)}</UiEntity>,
@@ -543,13 +573,11 @@ function labScreen(mobile: boolean) {
     </UiEntity>,
     mobile ? null : (
       <UiEntity key="k" uiTransform={{ positionType: 'absolute', position: { top: 880, left: 0 }, width: '100%', flexDirection: 'row', justifyContent: 'center' }}>
-                {Key('F', 'Shooting mode', 18)}
-        {Key('SHIFT', 'Aim', 18)}
         {Key('CLICK', 'Fire', 18)}
-        {Key('1', 'Jump pad', 18)}
+        {Key('F', 'Jump pad', 18)}
       </UiEntity>
     )
-  ])
+  ], 3)
 }
 
 /** The end of a round: EXTRACTED, LEFT BEHIND or SUBJECT CONTAINED, the times, who got out. */
@@ -568,7 +596,7 @@ function resultScreen(mobile: boolean) {
     </UiEntity>
   )
   const people = subjects(round.phase).slice(0, 8)
-  return full([
+  return stage([
     <UiEntity key="s" uiTransform={{ positionType: 'absolute', position: { top: 0, left: 0 }, width: '100%', height: '100%' }} uiBackground={{ color: won ? rgba('#040A07', 0.78) : rgba('#140504', 0.78) }} />,
     <UiEntity key="t" uiTransform={{ positionType: 'absolute', position: { top: mobile ? 60 : 96, left: 0 }, width: '100%', flexDirection: 'column', alignItems: 'center' }}>
       {T(`SUBJECT ${me ? subjectNumber(me) : '----'} · ROUND RESULT`, mobile ? 26 : 18, color, { font: 'mono', align: 'middle-center', w: 1400 })}
@@ -599,7 +627,7 @@ function resultScreen(mobile: boolean) {
         <UiEntity uiTransform={{ width: Math.round(260 * Math.max(0, Math.min(1, round.nextIn / (round.phase === 'lost' ? ROUND.lostShow : ROUND.celebrate)))), height: 6 }} uiBackground={{ color: INK }} />
       </UiEntity>
     </UiEntity>
-  ])
+  ], 1)
 }
 
 function tipPanel() {
@@ -718,7 +746,7 @@ function mobileHud() {
                 <UiEntity uiTransform={{ positionType: 'absolute', position: { left: 4, top: 4 }, width: Math.round(788 * share), height: 18 }} uiBackground={{ color: share > 0.3 ? RED : AMBER }} />
               </UiEntity>
               <UiEntity uiTransform={{ width: 800, margin: { top: 8 }, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                {T(`${weakSpotsOnline().on}/${weakSpotsOnline().of} WEAK SPOTS`, 24, SOFT, { font: 'mono', w: 400 })}
+                {T(`${weakSpotsOnline().on}/${weakSpotsOnline().of} WEAK SPOTS${bossEvolution().stage >= 2 && bossEvolution().armour > 0.01 ? ` · ARMOUR ${Math.round(bossEvolution().armour * 100)}%` : ''}`, 24, SOFT, { font: 'mono', w: 520 })}
                 {round.phase === 'fight' && isSpinning() ? Chip('OVERLOAD', HAZARD, true, 22) : round.phase === 'fight' && isHuntingMe() ? Chip('LOCKED ON YOU', RED, true, 22) : null}
               </UiEntity>
             </UiEntity>
@@ -735,10 +763,10 @@ function mobileHud() {
           <UiEntity uiTransform={{ width: 860, padding: { left: 28, right: 28, top: 16, bottom: 18 }, flexDirection: 'column', borderWidth: 2, borderColor: EDGE }} uiBackground={{ color: PANEL }}>
             <UiEntity uiTransform={{ width: 804, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
               {T(w.spec.name.toUpperCase(), 46, w.raised ? INK : SOFT, { font: 'display', h: 54 })}
-              {T(!w.raised ? 'LOWERED' : w.locked ? 'OVERHEATED' : `HEAT ${Math.round(Math.min(1, w.heat) * 100)}%`, 24, w.locked ? AMBER : w.raised ? gun : MUTED, { font: 'mono', align: 'middle-right' })}
+              {T(!w.raised ? 'LOWERED' : w.locked ? (w.lockLeft > 0 ? `OVERHEATED ${w.lockLeft.toFixed(1)} S` : 'OVERHEATED') : w.reload > 0 ? `RELOADING ${(w.reload * w.spec.interval).toFixed(1)} S` : w.spec.mode === 'rocket' ? 'READY' : `HEAT ${Math.round(Math.min(1, w.heat) * 100)}%`, 24, w.locked ? AMBER : w.raised ? gun : MUTED, { font: 'mono', align: 'middle-right' })}
             </UiEntity>
             <UiEntity uiTransform={{ width: 804, height: 12, margin: { top: 8 } }} uiBackground={{ color: TRACK }}>
-              <UiEntity uiTransform={{ width: Math.round(804 * Math.min(1, w.locked ? 1 : w.heat)), height: 12 }} uiBackground={{ color: w.locked ? AMBER : gun }} />
+              <UiEntity uiTransform={{ width: Math.round(804 * Math.min(1, w.locked && !w.spec.overheat ? 1 : w.heat)), height: 12 }} uiBackground={{ color: w.locked ? AMBER : gun }} />
             </UiEntity>
           </UiEntity>
         ) : (
@@ -748,20 +776,15 @@ function mobileHud() {
         )}
         </UiEntity>
         {/* our buttons: above Decentraland's own, on the right */}
-        {/* PAD: throws a jump pad (always there, armed or not), left of the gun buttons */}
-        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 690, bottom: 540 }, flexDirection: 'row', alignItems: 'center' }}>
+        {/* PAD: throws a jump pad (always there, armed or not), left of FIRE */}
+        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 330, bottom: 540 }, flexDirection: 'row', alignItems: 'center' }}>
           {jumpPadHud().nowhere ? T('NO FLOOR THERE', 24, AMBER, { font: 'mono', w: 260, align: 'middle-right' }) : null}
           <UiEntity uiTransform={{ margin: { right: 14 } }}>{T(`${jumpPadHud().charges}`, 34, PAD_COLOR, { font: 'mono', w: 30, align: 'middle-right' })}</UiEntity>
           {touchButton('PAD', 130, PAD_COLOR, false, () => throwJumpPad())}
         </UiEntity>
-        {/* LOWER sits apart from AIM and FIRE (a gap, and white), so it is not hit by mistake */}
-        {w.spec ? (
+        {w.spec && w.raised ? (
           <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 60, bottom: 540 }, flexDirection: 'row', alignItems: 'flex-end' }}>
-            <UiEntity uiTransform={{ margin: { right: 40 } }}>
-              {touchButton(w.raised ? 'LOWER' : 'SHOOT', w.raised ? 120 : 170, w.raised ? rgba('#FFFFFF', 0.5) : gun, false, () => toggleShootingMode())}
-            </UiEntity>
-            {w.raised ? touchButton('AIM', 150, gun, w.aiming, () => toggleAim()) : null}
-            {w.raised ? touchButton('FIRE', 220, gun, false, () => setTouchFire(true), () => setTouchFire(false)) : null}
+            {touchButton('FIRE', 220, gun, false, () => setTouchFire(true), () => setTouchFire(false))}
           </UiEntity>
         ) : null}
       </ScreenInsetArea>

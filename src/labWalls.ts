@@ -10,8 +10,13 @@ export const LAB_WALLS_MODEL = 'assets/models/lab_walls.glb'
 export const LAB_WALLS_COLLIDER = 'assets/models/colliders/arena_wall.gltf'
 
 export function buildLabWalls() {
+  // The look of it sits a centimetre and a half low. Its beam round the bottom of the white wall
+  // tops out at exactly 22.4 m, the height of the bottom ring catwalk, and reaches under the
+  // catwalk's back plate; two surfaces at one height flicker against each other, all the way
+  // round. Low by a hair, the catwalk is always on top (and so is the arena floor at 4 m, and the
+  // top ring at the extraction doorway's sill). Its collision (below) stays where it was.
   const walls = engine.addEntity()
-  Transform.create(walls, { position: Vector3.create(CENTER, 0, CENTER) })
+  Transform.create(walls, { position: Vector3.create(CENTER, -0.015, CENTER) })
   GltfContainer.create(walls, {
     src: LAB_WALLS_MODEL,
     // to look at only: it is single sheets, pipes and lenses, which make poor collision

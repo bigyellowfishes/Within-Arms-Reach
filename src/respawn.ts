@@ -1,3 +1,4 @@
+import { splash } from './portal'
 import { engine, Transform } from '@dcl/sdk/ecs'
 import { Vector3 } from '@dcl/sdk/math'
 import { movePlayerTo } from '~system/RestrictedActions'
@@ -77,6 +78,7 @@ function respawnSystem() {
   respawning = true
   portalAt = Date.now()
   playSound('portal')
+  splash(p) // a ripple spreads from where they went in
   // the portal takes your gun and spits you out in the starting lab, somewhere on its floor
   dropWeapon()
   resetCheckpoint()

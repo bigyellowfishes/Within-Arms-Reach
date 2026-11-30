@@ -17,7 +17,7 @@ import { Vector3, Quaternion, Color4, Color3 } from '@dcl/sdk/math'
 import { movePlayerTo, triggerSceneEmote, stopEmote } from '~system/RestrictedActions'
 import { CENTER } from './floor'
 import { isHeadless } from './sync'
-import { CLIMB, LADDER, LIFT } from './config'
+import { CLIMB, LADDER, LIFT, UNLOCK } from './config'
 import { sharedNow } from './clock'
 
 // ============================================================================================
@@ -263,7 +263,7 @@ export function placeModule(kind: ModuleKind, bay: number, level: number, varian
     })
     MeshCollider.setBox(box, ColliderLayer.CL_POINTER)
     pointerEventsSystem.onPointerDown(
-      { entity: box, opts: { button: InputAction.IA_POINTER, hoverText: 'Climb (or walk into it)', maxDistance: 10 } },
+      { entity: box, opts: { button: InputAction.IA_POINTER, hoverText: 'Climb up (or walk into it)', maxDistance: 10 } },
       () => clickLadder(mod)
     )
     mod.clickBox = box
@@ -335,7 +335,8 @@ function placeStep(c: Climb) {
 
 function startClimb(mod: Module, dir: 1 | -1) {
   if (climb || mod.moving) return
-  if (dir > 0 && topSealed && mod.level + 1 >= MAX_LEVEL) return sealBlocked() // the top deck is shut
+  if (dir < 0 && !LADDER.climbDown) return // ladders only go up: the way down is a drop, stairs or a lift
+  if (dir > 0 && sealLevel !== undefined && mod.level + 1 >= sealLevel) return sealBlocked() // the floors above are shut
   const w = moduleWorldPose(mod)
   const y = dir > 0 ? w.y : w.y + LEVEL_H
   const step = engine.addEntity()
@@ -377,7 +378,7 @@ export function cancelClimb() {
   stopEmote({}).catch(() => {})
 }
 
-/** Click a ladder: go up it from the lower half, down it from the upper half. */
+/** Click a ladder: go up it from the lower half, down it from the upper half (if ladders go down: LADDER.climbDown). */
 function clickLadder(mod: Module) {
   const player = Transform.getOrNull(engine.PlayerEntity)
   if (!player || climb) return
@@ -786,7 +787,6 @@ const LIFT_TRAVEL = LIFT.travel // seconds moving
 const LIFT_WAIT = LIFT.wait // seconds parked at each end
 
 function liftSystem(dt: number) {
-  liftsOpen = topSealed ? 0 : Math.min(1, liftsOpen + dt / 2)
   const now = sharedNow() // shared clock: every player's lifts line up
   for (const mod of modules.values()) {
     if (!mod.car) continue
@@ -799,42 +799,63 @@ function liftSystem(dt: number) {
     else if (t < 2 * LIFT_WAIT + travel) s = 1
     else s = 1 - (t - 2 * LIFT_WAIT - travel) / travel
     s = s * s * (3 - 2 * s)
-    if (mod.level + mod.span >= MAX_LEVEL) s *= liftsOpen // a lift to the top deck waits at the bottom while it is sealed
+    // a lift up into sealed floors waits at the bottom, and eases back into its run once they open
+    const blocked = sealLevel !== undefined && mod.level + mod.span >= sealLevel
+    const open = Math.max(0, Math.min(1, (liftOpen.get(mod.id) ?? 1) + (blocked ? -dt * 4 : dt / 2)))
+    liftOpen.set(mod.id, open)
+    s *= open
     Transform.getMutable(mod.car).position = Vector3.create(0, s * LEVEL_H * mod.span, 0)
   }
 }
 
-// ------------------------------------------------------------------ the sealed top deck
-// The top ring (MAX_LEVEL), where the extraction door is, is shut until the arm is destroyed: a
-// red containment field hangs just under it all the way round. It is solid, so stairs end in it;
-// ladders up to it will not start; lifts up to it wait at the bottom. Anyone who still gets up
-// there (a jump, a glide) is put back where they last stood below it. round.ts opens it.
-let topSealed = true
-let liftsOpen = 0 // 0 to 1: lifts to the top deck easing back into their run once it opens
-let sealParts: Entity[] = []
+// ------------------------------------------------------------------ the sealed floors
+// The upper floors open as the arm is worn down (round.ts says how far: UNLOCK in config.ts).
+// A red containment field hangs right round the wall just under the lowest floor still shut. It
+// is solid, so stairs end in it; ladders up into it will not start; lifts up into it wait at the
+// bottom. Anyone who still gets above it (a jump pad, a glide) is put back where they last stood
+// below it. As floors open the field moves up; once the arm is destroyed it is gone.
+let sealLevel: number | undefined = UNLOCK.levels[0] // the lowest level that is shut (undefined: all open)
+const liftOpen = new Map<number, number>() // each lift: 0 waiting at the bottom .. 1 running
+let sealParts: { e: Entity; dy: number }[] = []
 let sealNoticeAt = -99
+let unlockedAt = -99
 let lastBelow: Vector3 | undefined
 let lastBelowAt = 0
-const SEAL_Y = () => levelY(MAX_LEVEL) - 0.7 // the field's middle, just under the top deck
+const SEAL_Y = () => levelY(sealLevel ?? MAX_LEVEL) - 0.7 // the field's middle, just under the lowest shut floor
 
 function sealBlocked() {
   sealNoticeAt = sharedNow()
 }
 
-/** For the HUD: seconds since the player last ran into the sealed top deck. */
+/** For the HUD: seconds since the player last ran into the field. */
 export function sinceTopSealBlocked() {
   return sharedNow() - sealNoticeAt
 }
 
-export function isTopSealed() {
-  return topSealed
+/** For the HUD: seconds since more floors opened. */
+export function sinceUnlock() {
+  return sharedNow() - unlockedAt
 }
 
-/** round.ts: the top deck is shut unless the arm is destroyed (escape, won). */
-export function setTopSealed(on: boolean) {
-  if (on === topSealed) return
-  topSealed = on
-  for (const e of sealParts) Transform.getMutable(e).scale = on ? sealScale.get(e)! : Vector3.Zero() // at no size it neither shows nor blocks
+/** Is any of the wall still shut, and from which level up. */
+export function isTopSealed() {
+  return sealLevel !== undefined
+}
+export function sealedFrom() {
+  return sealLevel
+}
+
+/** round.ts: shut everything from this level up (undefined: open it all). */
+export function setSealLevel(level: number | undefined) {
+  if (level === sealLevel) return
+  if (sealLevel !== undefined && (level === undefined || level > sealLevel)) unlockedAt = sharedNow()
+  sealLevel = level
+  const y = SEAL_Y()
+  for (const part of sealParts) {
+    const t = Transform.getMutable(part.e)
+    t.position = Vector3.create(t.position.x, y + part.dy, t.position.z)
+    t.scale = level === undefined ? Vector3.Zero() : sealScale.get(part.e)! // at no size it neither shows nor blocks
+  }
 }
 const sealScale = new Map<Entity, Vector3>()
 
@@ -866,13 +887,13 @@ function buildTopSeal() {
     })
     sealScale.set(solid, solidScale)
     sealScale.set(sheet, sheetScale)
-    sealParts.push(solid, sheet)
+    sealParts.push({ e: solid, dy: 0 }, { e: sheet, dy: -0.12 })
   }
 }
 
 /** Every frame while sealed: tell the player when they reach it, and put back anyone who got past it. */
 function topSealSystem() {
-  if (!topSealed) return
+  if (sealLevel === undefined) return
   const me = Transform.getOrNull(engine.PlayerEntity)
   if (!me) return
   const p = me.position
@@ -889,8 +910,8 @@ function topSealSystem() {
   }
   if (p.y < ceiling - 2.6) return
   sealBlocked() // right under it: say why they can go no higher
-  if (p.y > ceiling - 0.3 && lastBelow) {
-    console.log('Top deck sealed: putting the player back below it')
+  if (p.y > ceiling - 0.3 && p.y < ceiling + LEVEL_H * 2 && lastBelow) {
+    console.log('Sealed floors: putting the player back below the field')
     cancelClimb()
     movePlayerTo({ newRelativePosition: lastBelow }).catch(() => {})
   }

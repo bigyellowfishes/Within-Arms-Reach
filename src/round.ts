@@ -1,4 +1,4 @@
-import { engine } from '@dcl/sdk/ecs'
+import { engine, InputModifier, Transform } from '@dcl/sdk/ecs'
 import { Vector3 } from '@dcl/sdk/math'
 import { movePlayerTo } from '~system/RestrictedActions'
 import { isHeadless, isLeader, myId, playerCount, scenePlayers } from './sync'
@@ -7,8 +7,9 @@ import { bossHealth, startBossFight, reinforceBoss, reviveBoss, setBossFighting 
 import { openStartDoor, closeStartDoor } from './startRoom'
 import { inExtraction, openExtractionDoor, closeExtractionDoor, launchDropship } from './extraction'
 import { resetCheckpoint } from './respawn'
+import { setTopSealed } from './modules'
 import { dropWeapon } from './weapons'
-import { BOSS, ROUND } from './config'
+import { BOSS, EXTRACTION, ROUND } from './config'
 
 // ============================================================================================
 // Rounds. A round is one fight, and it can be won:
@@ -146,12 +147,61 @@ export function roundHud() {
 
 /** Put this player back in the starting lab, as they arrived: lowest checkpoint, no gun. */
 function sendHome() {
+  unfreeze() // held aboard the dropship: let go first, or the move can be ignored
   resetCheckpoint()
   dropWeapon()
+  moveHome()
+  homeCheckIn = 1 // and make sure it worked
+  homeTries = 0
+}
+
+function moveHome() {
   const [x0, x1] = ROUND.labX
   const [z0, z1] = ROUND.labZ
   const at = Vector3.create(x0 + Math.random() * (x1 - x0), ROUND.labY, z0 + Math.random() * (z1 - z0)) // spread out, not all on one spot
   movePlayerTo({ newRelativePosition: at, cameraTarget: Vector3.create(ROUND.lookAt[0], ROUND.lookAt[1], ROUND.lookAt[2]) }).catch((e) => console.log('Return to the lab failed', e))
+}
+
+// Everyone starts in the lab. A player who arrives anywhere else (a phone that did not use the
+// spawn point, or arrived before the lab's floor) is moved there; so is anyone found below it.
+let arrived = false
+function arrivalSystem() {
+  const me = Transform.getOrNull(engine.PlayerEntity)
+  if (!me || (me.position.x === 0 && me.position.y === 0 && me.position.z === 0)) return
+  const p = me.position
+  const [x0, x1] = ROUND.labX
+  const [z0, z1] = ROUND.labZ
+  const overLab = p.x > x0 - 10 && p.x < x1 + 5 && p.z > z0 - 9 && p.z < z1 + 9
+  if (!arrived) {
+    arrived = true
+    if (overLab && Math.abs(p.y - ROUND.labY) < 3) return // where they should be
+    console.log(`Arrived at ${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)}: moving to the lab`)
+  } else if (!(overLab && p.y < ROUND.labY - 4)) return // fell out of the lab
+  moveHome()
+  homeCheckIn = 1
+  homeTries = 0
+}
+
+// A move can be dropped (the player was being held, riding something, or the engine was busy):
+// a second after sending them home, check they are in the lab, and send them again if not.
+let homeCheckIn = 0
+let homeTries = 0
+function homeCheckSystem(dt: number) {
+  if (homeCheckIn <= 0) return
+  homeCheckIn -= dt
+  if (homeCheckIn > 0) return
+  const me = Transform.getOrNull(engine.PlayerEntity)
+  if (!me) return
+  const [x0, x1] = ROUND.labX
+  const [z0, z1] = ROUND.labZ
+  const p = me.position
+  const home = p.x >= x0 - 1 && p.x <= x1 + 1 && p.z >= z0 - 1 && p.z <= z1 + 1 && Math.abs(p.y - ROUND.labY) < 4
+  if (home || homeTries >= 4) return
+  homeTries++
+  console.log(`Not back in the lab yet (try ${homeTries}): sending home again`)
+  unfreeze()
+  moveHome()
+  homeCheckIn = 1
 }
 
 function newRound(now: number, counting: boolean) {
@@ -261,10 +311,46 @@ export function roundStep(dt: number) {
   } else openStartDoor() // fight, escape, won or lost: the way out of the lab stays open
   if (s.phase === 'escape' || s.phase === 'won') openExtractionDoor()
   else closeExtractionDoor()
+  setTopSealed(s.phase !== 'escape' && s.phase !== 'won') // the top deck opens with the extraction door
   if (s.phase === 'won') launchDropship() // away with whoever made it aboard
+}
+
+// Aboard the dropship, a player stays aboard: once they are in the cabin and have stopped
+// moving, they cannot walk, run or jump until the round is over (they can still look around).
+// Stopping first lets them walk in and pick their spot. It takes hold without waiting for the
+// server; and it lets go when the round moves on and they are sent home.
+let frozen = false
+let lastXZ: [number, number] | undefined
+let stillFor = 0
+function unfreeze() {
+  stillFor = 0
+  if (!frozen) return
+  frozen = false
+  InputModifier.deleteFrom(engine.PlayerEntity)
+}
+function boardedSystem(dt: number) {
+  const me = Transform.getOrNull(engine.PlayerEntity)
+  const phase = state.phase
+  const live = EXTRACTION.freezeAboard && (phase === 'escape' || phase === 'won')
+  if (me && dt > 0) {
+    const step = lastXZ === undefined ? 0 : Math.hypot(me.position.x - lastXZ[0], me.position.z - lastXZ[1])
+    lastXZ = [me.position.x, me.position.z]
+    const inCabin = phase === 'escape' && inExtraction(me.position)
+    stillFor = inCabin && step / dt < EXTRACTION.stillSpeed ? stillFor + dt : 0
+  }
+  // once held it stays held (the ship lifting off takes the cabin away from where it was)
+  const aboard = live && (frozen || stillFor >= EXTRACTION.stillTime)
+  if (aboard === frozen) return
+  frozen = aboard
+  if (aboard) InputModifier.createOrReplace(engine.PlayerEntity, { mode: InputModifier.Mode.Standard({ disableAll: true }) })
+  else InputModifier.deleteFrom(engine.PlayerEntity)
 }
 
 /** Scenes run the round every frame. (The server steps it itself: see server.ts.) */
 export function setupRound() {
-  if (!isHeadless()) engine.addSystem(roundStep)
+  if (isHeadless()) return
+  engine.addSystem(roundStep)
+  engine.addSystem(boardedSystem)
+  engine.addSystem(homeCheckSystem)
+  engine.addSystem(arrivalSystem)
 }

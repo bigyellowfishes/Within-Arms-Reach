@@ -2,7 +2,7 @@ import { engine } from '@dcl/sdk/ecs'
 import { room } from './messages'
 import { markServer, reportPlayer, forgetAbsent, playerCount } from './sync'
 import { buildModules, wallStep, wallWire, takeWallDirty, allModules } from './modules'
-import { spawnBoss, bossStep, bossWire, takeBossDirty, bossHealth, takeHealthDirty, damageBoss, bossPhase } from './boss'
+import { spawnBoss, bossStep, bossWire, takeBossDirty, bossHealth, takeHealthDirty, damageBoss, bossPhase, spotHit, spotsWire, takeSpotsDirty } from './boss'
 import { roundStep, roundWire, takeRoundDirty, roundHud, outWire, takeOutDirty } from './round'
 import { SERVER, WEAPONS } from './config'
 
@@ -65,6 +65,7 @@ export function runServer(): void {
     sendRound(to)
     sendHealth(to)
     void room.send('boss', { json: bossWire() }, { to })
+    void room.send('spots', { json: spotsWire() }, { to })
     void room.send('wall', { json: wallWire() }, { to })
     void room.send('guns', { json: JSON.stringify(guns) }, { to })
     void room.send('out', { json: outWire() }, { to })
@@ -84,6 +85,13 @@ export function runServer(): void {
     const d = Math.min(data.d, a.damage)
     a.damage -= d
     if (d > 0) damageBoss(d, address) // who did it matters: hurting the arm draws it to them
+  })
+
+  // damage to one weak spot: it only counts towards overloading it (the damage itself came in 'dmg')
+  room.onMessage('spotHit', (data, context) => {
+    const address = context?.from?.toLowerCase()
+    if (!address || !ok(data.d) || !(data.d > 0) || !Number.isInteger(data.i)) return
+    spotHit(data.i, Math.min(data.d, SERVER.maxDamagePerSecond))
   })
 
   room.onMessage('shot', (data, context) => {
@@ -165,6 +173,7 @@ export function runServer(): void {
       const repeat = t - repeatAt >= SERVER.repeat * 1000
       if (repeat) repeatAt = t
       if (takeBossDirty() || repeat) void room.send('boss', { json: bossWire() })
+      if (takeSpotsDirty() || repeat) void room.send('spots', { json: spotsWire() })
       if (takeWallDirty() || repeat) void room.send('wall', { json: wallWire() })
       if (takeOutDirty() || repeat) void room.send('out', { json: outWire() })
       if (gunsDirty || repeat) {

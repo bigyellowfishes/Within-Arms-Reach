@@ -1,4 +1,4 @@
-import { engine, Entity, Transform, GltfContainer, ColliderLayer, LightSource } from '@dcl/sdk/ecs'
+import { engine, Entity, Transform, GltfContainer, ColliderLayer, LightSource, MeshCollider } from '@dcl/sdk/ecs'
 import { Vector3, Color3 } from '@dcl/sdk/math'
 import { CENTER } from './floor'
 import { START } from './config'
@@ -15,6 +15,15 @@ let leaves: { entity: Entity; side: number }[] = []
 let open = 0 // 0 shut .. 1 fully open
 let target = 0
 let waited = 0
+
+// The lab's floor, as a plain box under the modelled one (22.4 m up, 127.45 .. 143.45 across,
+// 7.5 m either side of the middle). A box is solid from the very first frame, before a slow
+// phone has loaded the room's model, so nobody arriving falls through to the ground.
+function solidFloor() {
+  const e = engine.addEntity()
+  Transform.create(e, { position: Vector3.create(CENTER + 71.45, 22.3, CENTER), scale: Vector3.create(16, 0.2, 15) })
+  MeshCollider.setBox(e, ColliderLayer.CL_PHYSICS)
+}
 
 function model(file: string) {
   const e = engine.addEntity()
@@ -56,6 +65,7 @@ function doorSystem(dt: number) {
 const LAMPS = [Vector3.create(67.5, 30.6, 0), Vector3.create(75.5, 30.6, 0)]
 
 export function buildStartRoom() {
+  solidFloor()
   model('lab_room.gltf')
   if (START.lightIntensity > 0) {
     for (const at of LAMPS) {

@@ -4,13 +4,14 @@ import { movePlayerTo } from '~system/RestrictedActions'
 import { CENTER, FLOOR_TOP } from './floor'
 import { levelY, RING_LEVEL, RING_LEVELS, R_DECK, R_BACK, R_WALL } from './modules'
 import { isCarryingMe } from './boss'
-import { CLIMB } from './config'
+import { CLIMB, ROUND } from './config'
+import { dropWeapon } from './weapons'
 import { playSound } from './sound'
 
 // ============================================================================================
-// Checkpoints. Players spawn on the lowest ring catwalk. Standing on a higher checkpoint ring
-// saves it. Anyone who falls or is thrown into the portal comes back on the highest ring they
-// have saved, at the point round the wall where they went in.
+// The portal. Anyone who falls or is thrown into it loses their gun and is sent back to the
+// starting lab, to arm themselves and climb again from the bottom. (Standing on a higher
+// checkpoint ring is still noted, for the HUD's height tier, but no longer brings you back there.)
 // Needs ALLOW_TO_MOVE_PLAYER_INSIDE_SCENE in scene.json (already granted).
 // ============================================================================================
 
@@ -27,6 +28,12 @@ export const SPAWN_POINT = Vector3.create(
 
 let checkpoint = RING_LEVEL
 let respawning = false
+let portalAt = 0 // Date.now() when the portal last sent this player back
+
+/** Seconds since the portal last sent this player back to the lab (for the HUD). */
+export function sincePortal(): number {
+  return portalAt ? (Date.now() - portalAt) / 1000 : 999
+}
 
 /** The ring level this player comes back to. */
 export function checkpointLevel(): number {
@@ -68,12 +75,15 @@ function respawnSystem() {
 
   if (respawning || p.y > FALL_LIMIT) return
   respawning = true
+  portalAt = Date.now()
   playSound('portal')
-  // come back on the saved ring, at the same point round the wall
-  const angle = Math.atan2(p.z - CENTER, p.x - CENTER)
-  const y = levelY(checkpoint)
-  const back = Vector3.create(CENTER + RING_R * Math.cos(angle), y + 0.3, CENTER + RING_R * Math.sin(angle))
-  movePlayerTo({ newRelativePosition: back, cameraTarget: Vector3.create(CENTER, y + 10, CENTER) })
+  // the portal takes your gun and spits you out in the starting lab, somewhere on its floor
+  dropWeapon()
+  resetCheckpoint()
+  const [x0, x1] = ROUND.labX
+  const [z0, z1] = ROUND.labZ
+  const back = Vector3.create(x0 + Math.random() * (x1 - x0), ROUND.labY, z0 + Math.random() * (z1 - z0))
+  movePlayerTo({ newRelativePosition: back, cameraTarget: Vector3.create(ROUND.lookAt[0], ROUND.lookAt[1], ROUND.lookAt[2]) })
     .catch((e) => console.log('Respawn failed', e))
     .finally(() => {
       respawning = false

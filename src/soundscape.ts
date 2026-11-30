@@ -1,6 +1,6 @@
 import { engine } from '@dcl/sdk/ecs'
 import { playSound, loopSound, setupSound } from './sound'
-import { bossPhase } from './boss'
+import { bossPhase, isSpinning } from './boss'
 import { isPursuing } from './searchlight'
 import { roundHud } from './round'
 
@@ -61,7 +61,7 @@ function soundscapeSystem() {
     else if (arm === 'down' && seenArm !== undefined) playSound('power_down')
     seenArm = arm
   }
-  loopSound('alarm_loop', isPursuing() && arm !== 'down')
+  loopSound('alarm_loop', (isPursuing() || isSpinning()) && arm !== 'down')
 }
 
 export function setupSoundscape() {

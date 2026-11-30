@@ -9,16 +9,16 @@ import { isMobile } from '@dcl/sdk/platform'
 import { movePlayerTo } from '~system/RestrictedActions'
 import { CENTER } from './floor'
 import { levelY, isRing, R_WALL } from './modules'
-import { bossZone, damageBoss, zoneDamage, isBossDown, HitZone } from './boss'
+import { bossZone, damageBoss, zoneDamage, isBossDown, isSpinning, HitZone, weakSpotIndex } from './boss'
 import { isLeader, myId, scenePlayers } from './sync'
 import { room } from './messages'
-import { WEAPONS, WEAPON_PICKUPS, WEAPON_HANDLING, WeaponKind, WeaponSpec } from './config'
+import { WEAPONS, WEAPON_PICKUPS, WEAPON_HANDLING, SPECIAL, WeaponKind, WeaponSpec } from './config'
 import { playSound, loopSound, varied, SoundName } from './sound'
 
 // ============================================================================================
 // Weapons. Nobody starts with one: the five guns float over the ring catwalks as pickups
-// (WEAPON_PICKUPS in config.ts), turning slowly in a glow of their own colour. Walk up to one and
-// press E to take it; you carry one at a time, and taking another swaps it. A pickup is gone (for
+// (WEAPON_PICKUPS in config.ts), turning slowly in a glow of their own colour. Run through one
+// (or press E on it from a few metres) to take it; you carry one at a time, and taking another swaps it. A pickup is gone (for
 // you) while you carry its gun; everyone else still sees it, so any number of players can arm.
 //
 //   pulse pistol   one accurate bolt per click
@@ -120,7 +120,8 @@ function animSystem(dt: number) {
 }
 
 // ------------------------------------------------------------------ pickups
-type Pickup = { root: Entity; kind: WeaponKind }
+type Pickup = { root: Entity; kind: WeaponKind; at: Vector3 }
+const pickups: Pickup[] = []
 let takenFrom: Pickup | undefined // where this player's gun came from: that pickup is gone while they carry it
 
 const GLOW_TEX = Material.Texture.Common({ src: 'assets/textures/pickup_glow.png' })
@@ -151,8 +152,10 @@ function buildPickups() {
     for (const deg of row.angles) {
       const a = (deg * Math.PI) / 180
       const root = engine.addEntity()
-      Transform.create(root, { position: Vector3.create(CENTER + r * Math.cos(a), levelY(row.level), CENTER + r * Math.sin(a)) })
-      const pickup: Pickup = { root, kind: row.kind }
+      const at = Vector3.create(CENTER + r * Math.cos(a), levelY(row.level), CENTER + r * Math.sin(a))
+      Transform.create(root, { position: at })
+      const pickup: Pickup = { root, kind: row.kind, at }
+      pickups.push(pickup)
       // The gun hangs in the air, rising and falling and turning slowly. Both movements are
       // tweens, which the engine runs itself, so they stay smooth however busy the scene is.
       const bob = engine.addEntity()
@@ -191,6 +194,22 @@ function buildPickups() {
         () => take(pickup)
       )
     }
+  }
+}
+
+/** Every frame: a player who runs through a pickup takes its gun (the one they carry is never on show to take). */
+function walkOverSystem() {
+  if (!WEAPON_HANDLING.walkOverTake) return
+  const me = Transform.getOrNull(engine.PlayerEntity)
+  if (!me) return
+  const r = WEAPON_HANDLING.walkOverRadius
+  for (const p of pickups) {
+    if (p === takenFrom) continue
+    const dy = me.position.y - p.at.y
+    if (dy < -0.5 || dy > 2.2) continue // the deck above or below
+    if (Math.hypot(me.position.x - p.at.x, me.position.z - p.at.z) > r) continue
+    take(p)
+    return
   }
 }
 
@@ -357,6 +376,12 @@ let scoped: Scope | undefined
 let aimFor = 0 // seconds the gun has been held up
 let climb = 0 // how fast the player is rising or falling (metres a second)
 let lastY: number | undefined
+// Scoping needs a steady footing: while the player is walking or running the scope stays down
+// (the gun can still be aimed), and it only comes up once they have stood still for a moment.
+let pace = 0 // how fast the player is moving across the ground (metres a second, smoothed)
+let lastXZ: [number, number] | undefined
+let stillFor = 0 // seconds since the player last moved
+let steady = true // still enough to look through a scope
 const scopeCams = new Map<WeaponKind, Entity>()
 
 /** The scene's own camera for a scoped gun: its field of view is the scope's. */
@@ -639,6 +664,7 @@ function effectsSystem(dt: number) {
 // ------------------------------------------------------------------ damage, sent to the server
 let pending = 0
 let sendIn = 0
+const spotPending = new Map<number, number>() // damage to each weak spot, to tell the server (it overloads them)
 
 function reportDamage(amount: number) {
   if (amount > 0 && !isBossDown()) pending += amount
@@ -651,18 +677,21 @@ function damageSystem(dt: number) {
   if (isLeader()) damageBoss(pending, myId())
   else void room.send('dmg', { d: Math.round(pending * 10) / 10 }) // the server knows who it came from
   pending = 0
+  if (!isLeader()) for (const [i, d] of spotPending) void room.send('spotHit', { i, d: Math.round(d * 10) / 10 })
+  spotPending.clear()
 }
 
 // ------------------------------------------------------------------ aiming and hitting
 // What the HUD shows about the last hit
 let hitAge = 99
 let hitZone: HitZone = 'arm'
+let hitImmune = false // the last hit landed while the arm was overloading, and did nothing
 let hitDamage = 0 // the damage of the hits landing now, added up while they keep coming (for the HUD's number)
 
 /** For the HUD: the gun in hand, whether it is raised and aimed, how hot it is, and how long ago a shot last landed on the arm. */
 export function weaponHud() {
   const spec = mine ? WEAPONS[mine.kind] : undefined
-  return { spec, heat, locked, hitAge, hitZone, hitDamage, raised, aiming, scoped: scoped !== undefined, ramp: spec?.mode === 'beam' ? beamBoost(spec) : 1 }
+  return { spec, heat, locked, hitAge, hitZone, hitDamage, hitImmune, raised, aiming, scoped: scoped !== undefined, scopeBlocked: aiming && !!spec?.scope && !steady, ramp: spec?.mode === 'beam' ? beamBoost(spec) : 1 }
 }
 
 function beamBoost(spec: WeaponSpec) {
@@ -720,7 +749,7 @@ function rayEntity(origin: Vector3) {
   return e
 }
 
-type Landed = { end: Vector3; zone?: HitZone; distance: number }
+type Landed = { end: Vector3; zone?: HitZone; distance: number; spot?: number }
 
 function cast(origin: Vector3, direction: Vector3, range: number, done: (hit: Landed) => void) {
   raycastSystem.registerGlobalDirectionRaycast(
@@ -735,7 +764,8 @@ function cast(origin: Vector3, direction: Vector3, range: number, done: (hit: La
         return
       }
       const zone = hit.entityId === undefined ? undefined : bossZone(hit.entityId as Entity)
-      done({ end: Vector3.create(hit.position.x, hit.position.y, hit.position.z), zone, distance: hit.length })
+      const spot = zone === 'weak' ? weakSpotIndex(hit.entityId as Entity) : undefined
+      done({ end: Vector3.create(hit.position.x, hit.position.y, hit.position.z), zone, distance: hit.length, spot })
     }
   )
 }
@@ -748,17 +778,25 @@ function fade(spec: WeaponSpec, distance: number) {
 
 let hitHeard = 0 // when a hit was last sounded: a scatter gun's eight bolts are one sound, not eight
 
-function landed(zone: HitZone | undefined, damage: number) {
+function landed(zone: HitZone | undefined, damage: number, spot?: number) {
   if (!zone || damage <= 0) return
   if (clock - hitHeard >= 0.07) {
     hitHeard = clock
-    playSound(zone === 'weak' ? 'hit_weak' : 'hit', { pitch: varied(0.06) })
+    const glance = SPECIAL.invulnerable && isSpinning() // a dull knock off an overloading arm
+    playSound(zone === 'weak' && !glance ? 'hit_weak' : 'hit', { pitch: glance ? 0.6 : varied(0.06) })
   }
-  const dealt = zoneDamage(zone, damage)
-  hitDamage = hitAge < 0.6 ? hitDamage + dealt : dealt
+  const fresh = hitAge < 0.6
   hitAge = 0
   hitZone = zone
+  hitImmune = SPECIAL.invulnerable && isSpinning()
+  if (hitImmune) {
+    hitDamage = 0 // overloading: the shot glances off (the server would not take it anyway)
+    return
+  }
+  const dealt = zoneDamage(zone, damage)
+  hitDamage = fresh ? hitDamage + dealt : dealt
   reportDamage(dealt)
+  if (zone === 'weak' && spot !== undefined && !isBossDown()) spotPending.set(spot, (spotPending.get(spot) ?? 0) + dealt)
 }
 
 // tell the others about a shot now and then, so they see it too (not every bolt of a burst)
@@ -782,7 +820,7 @@ function fire(kind: WeaponKind, spec: WeaponSpec) {
   if (spec.mode === 'rocket') {
     cast(a.origin, a.forward, spec.range, (hit) => {
       tell(kind, a.muzzle, hit.end, 0)
-      rocket(a.muzzle, hit.end, spec.speed ?? 50, spec.color, () => landed(hit.zone, spec.damage))
+      rocket(a.muzzle, hit.end, spec.speed ?? 50, spec.color, () => landed(hit.zone, spec.damage, hit.spot))
     })
     return
   }
@@ -791,7 +829,7 @@ function fire(kind: WeaponKind, spec: WeaponSpec) {
       streak(a.muzzle, hit.end, spec.color, w.beamWidth * (0.7 + 0.3 * beamBoost(spec)), spec.interval * 1.6)
       tell(kind, a.muzzle, hit.end, 0.25)
       if (hit.zone) {
-        landed(hit.zone, spec.damage * spec.interval * beamBoost(spec))
+        landed(hit.zone, spec.damage * spec.interval * beamBoost(spec), hit.spot)
         onTarget += spec.interval
         burst(hit.end, spec.color, 0.5 + 0.3 * beamBoost(spec), 0.12)
       } else onTarget = 0 // it has to stay on the arm to build up
@@ -803,7 +841,7 @@ function fire(kind: WeaponKind, spec: WeaponSpec) {
       streak(a.muzzle, hit.end, spec.color, w.tracerWidth, w.tracerTime)
       if (i === 0) tell(kind, a.muzzle, hit.end, 0.15)
       if (hit.zone) burst(hit.end, spec.color, 0.6, 0.12)
-      landed(hit.zone, spec.damage * fade(spec, hit.distance))
+      landed(hit.zone, spec.damage * fade(spec, hit.distance), hit.spot)
     })
   }
 }
@@ -831,9 +869,15 @@ function weaponSystem(dt: number) {
   if (me && dt > 0) {
     climb = lastY === undefined ? 0 : (me.position.y - lastY) / dt
     lastY = me.position.y
+    const step = lastXZ === undefined ? 0 : Math.hypot(me.position.x - lastXZ[0], me.position.z - lastXZ[1])
+    lastXZ = [me.position.x, me.position.z]
+    const now = step > 3 ? 0 : step / dt // a jump of metres in a frame is a teleport, not a step
+    pace += (now - pace) * Math.min(1, dt * 12)
+    stillFor = pace > WEAPON_HANDLING.scopeStillSpeed ? 0 : stillFor + dt
   }
   aimFor = aiming ? aimFor + dt : 0
-  setScoped(aiming && !!spec.scope && aimFor >= WEAPON_HANDLING.aimTime)
+  steady = !WEAPON_HANDLING.scopeNeedsStill || stillFor >= WEAPON_HANDLING.scopeSettle
+  setScoped(aiming && !!spec.scope && aimFor >= WEAPON_HANDLING.aimTime && steady)
   if (scoped?.zoom) driveScope(scoped, spec, dt)
   const held = inputSystem.isPressed(InputAction.IA_POINTER) || touchFire
   const clicked = inputSystem.isTriggered(InputAction.IA_POINTER, PointerEventType.PET_DOWN) || touchFireDown
@@ -859,6 +903,7 @@ function weaponSystem(dt: number) {
 // ------------------------------------------------------------------ setup
 export function setupWeapons() {
   buildPickups()
+  engine.addSystem(walkOverSystem)
   for (const kind of KINDS) if (WEAPONS[kind].scope) scopeCam(kind) // made now, so the engine has them ready
   // other players' shots, passed on by the server and drawn so everyone sees the fight
   room.onMessage('shotBy', (m) => {

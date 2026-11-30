@@ -20,6 +20,8 @@ export const CLIMB = {
   buildStartingLayout: true,
   /** The layout is built from this seed, so it is the same for every player. */
   layoutSeed: 11,
+  /** The mix of connectors in the starting layout: 4 ladders for every 2 stairs for every lift. Each step of a climb uses whichever kind is furthest behind its share, if it fits. */
+  connectorWeights: { ladder: 4, stairs: 2, lift: 1 },
   /** Complete routes from the spawn ring to the top built at start. */
   routes: 6,
   /** Extra decks scattered round the wall after the routes. Demo: 110 over 14 levels. */
@@ -53,6 +55,8 @@ export const GRAB = {
 }
 
 export const PLATFORM_MOVES = {
+  /** Does the arm pick up a platform now and then while searching? Off: the wall only moves in its special attack (SPECIAL). */
+  armEnabled: false,
   /** Seconds of searching between the arm's own platform moves: random in this range. */
   everyMin: 20,
   everyMax: 40,
@@ -64,11 +68,57 @@ export const PLATFORM_MOVES = {
    * `selfMoveTime` seconds, with at most `selfMax` pieces on the move at once (the arm's
    * included). Lower the two "every" numbers for a busier wall. selfEnabled: false stops it.
    */
-  selfEnabled: true,
+  selfEnabled: false,
   selfEveryMin: 1.5,
   selfEveryMax: 3.5,
   selfMoveTime: 5,
   selfMax: 6
+}
+
+/**
+ * The arm's special attack (src/boss.ts): every `every` of its health lost, it raises its fist and
+ * spins it for `spinTime` seconds, and `shuffleAt` seconds in, `share` of the wall's movable pieces
+ * tear out and land somewhere else, each taking `moveMin` to `moveMax` seconds. The climb always
+ * stays possible and occupied pieces stay put, so fewer may move than `share`.
+ */
+export const SPECIAL = {
+  every: 0.1,
+  spinTime: 6,
+  raiseTime: 1.2,
+  shuffleAt: 1.5,
+  /** Seconds the shuffle takes to get every piece going: a wave, not all on one frame. */
+  shuffleSpread: 2,
+  share: 0.8,
+  moveMin: 2.5,
+  moveMax: 4.5,
+  /** Degrees a second the fist spins at full speed, and the turret turns while it does. */
+  spinSpeed: 900,
+  turretTurn: 25,
+  /** The arm takes no damage while it is overloading (its weak spots do not burn either). */
+  invulnerable: true,
+  /**
+   * The special attacks it takes turns with, one after the other each time a mark is passed
+   * (which comes first changes from round to round). 'shuffle': pieces tear out and land
+   * elsewhere. 'carousel': whole floors turn round the wall (CAROUSEL).
+   */
+  attacks: ['shuffle', 'carousel'] as ('shuffle' | 'carousel')[]
+}
+
+/**
+ * The carousel special attack. Every floor (everything between two ring catwalks; the rings
+ * themselves stay put) turns round the wall as one, each at its own moment, one clockwise, the
+ * next anticlockwise, in a random order. Players on a floor are carried round with it.
+ */
+export const CAROUSEL = {
+  /** Seconds into the attack the first floor starts turning, and between one floor starting and the next. */
+  startAt: 1.5,
+  stagger: 0.9,
+  /** Seconds each floor takes to come out from the wall, go round and go back in, and how far round it goes (bays of 9 degrees; it takes the most that fits). */
+  turnTime: 6,
+  turnMin: 2,
+  turnMax: 4,
+  /** Degrees a second the arm's turret turns while it drives the floors round. */
+  turretTurn: 60
 }
 
 export const AGGRO = {
@@ -135,15 +185,15 @@ export const COLLISION = {
 export const LADDER = {
   /**
    * Metres per second. The climbing emote's hands and feet are timed to this: it must equal
-   * STRIDE / LOOP in blender/ladder_emote.py (1.02 m every 0.6 s). Change one, change the other.
+   * STRIDE / LOOP in blender/ladder_emote.py (1.02 m every 0.4 s). Change one, change the other.
    */
-  climbSpeed: 1.7
+  climbSpeed: 2.55
 }
 
 export const LIFT = {
   /** Seconds moving (scaled up for lifts that span more levels) and parked at each end. */
-  travel: 4,
-  wait: 3
+  travel: 2.2,
+  wait: 2
 }
 
 export const ROUND = {
@@ -221,8 +271,22 @@ export const BOSS = {
   armDamage: 0.25,
   /** Share that gets through on the hand. */
   handDamage: 1,
-  /** Share that gets through on one of the glowing cores in the hand. */
+  /**
+   * Share that gets through on a weak spot: anything glowing red on the arm. That is the four
+   * cores in the hand, the turret's eye, the elbow's eye, the palm's sensor eyes and the heat
+   * vents down each side of the palm: nine in all (src/boss.ts).
+   */
   weakDamage: 3,
+  /** If shooting the turret's big red eye does not count as a weak spot, set this: the eyes' hit boxes are on the wrong side. */
+  eyesFlipZ: false,
+  /**
+   * A weak spot overloads after this much damage (after the weak-spot bonus) and goes offline: a
+   * shutter closes over it and it counts as plain armour for spotOffline seconds. The damage it
+   * has taken drains at spotDrain of spotHealth a second while it is left alone.
+   */
+  spotHealth: 450,
+  spotOffline: 20,
+  spotDrain: 0.08,
   /** Seconds the arm takes to fold down once beaten. */
   collapseTime: 4
 }
@@ -246,7 +310,12 @@ export const EXTRACTION = {
   /** The dropship lifting off when the round is won: seconds of engines spooling up, seconds climbing, and the height it hovers at (metres; more would take its tail fins over the scene's height limit). */
   spoolTime: 2,
   climbTime: 4,
-  hover: 4
+  hover: 4,
+  /** Players who make it into the cabin are held there: no walking, running or jumping until the round ends. */
+  freezeAboard: true,
+  /** ... but only once they have stopped: moving slower than `stillSpeed` (metres a second) for `stillTime` seconds. */
+  stillSpeed: 0.3,
+  stillTime: 0.4
 }
 
 /** The arm blowing apart when it is beaten (src/wreck.ts). Only how it looks: nothing here changes the game. */
@@ -375,8 +444,16 @@ export const WEAPON_HANDLING = {
   shaftHeight: 3.2,
   shaftWidth: 0.7,
   ringSize: 1.5,
-  /** How close you must be to take a gun (metres). */
+  /** How close you must be to take a gun with E (metres). */
   takeDistance: 4,
+  /**
+   * Walking or running through a pickup takes its gun without pressing anything: within
+   * `walkOverRadius` metres of the middle of its glowing ring on the deck. If you already carry a
+   * gun it is swapped, and the old one goes back to its own pickup. `walkOverTake: false` leaves
+   * only E.
+   */
+  walkOverTake: true,
+  walkOverRadius: 0.9,
   /**
    * How the gun sits in the avatar's right hand: an offset (metres) and a turn (degrees) from the
    * hand bone. This is a first guess that has not been seen in the engine: if the gun points the
@@ -411,6 +488,14 @@ export const WEAPON_HANDLING = {
   scopeZoom: true,
   scopeSens: 0.06,
   scopeTurnsCamera: true,
+  /**
+   * The scope only works standing still: moving faster than `scopeStillSpeed` (metres a second)
+   * drops it back to an ordinary aim, and it comes back up after `scopeSettle` seconds of standing
+   * still. `scopeNeedsStill: false` lets players scope on the move again.
+   */
+  scopeNeedsStill: true,
+  scopeStillSpeed: 0.4,
+  scopeSettle: 0.25,
   /** Seconds a shot's streak stays visible. */
   tracerTime: 0.07,
   /** Thickness of a shot's streak, and of the beam (metres). */

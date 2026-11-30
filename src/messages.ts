@@ -30,6 +30,8 @@ export const MESSAGES = {
 
   /** Damage my shots have done to the arm since my last report. */
   dmg: Schemas.Map({ d: Schemas.Float }),
+  /** Damage a player's shots did to one weak spot (its number in src/boss.ts), to overload it. */
+  spotHit: Schemas.Map({ i: Schemas.Int, d: Schemas.Float }),
 
   /** I fired gun k from a to b: pass it on so the others see and hear it. */
   shot: Schemas.Map({
@@ -74,6 +76,9 @@ export const MESSAGES = {
 
   /** Who carries which gun, as JSON ({ address: gun number }), sent when it changes. */
   guns: Schemas.Map({ json: Schemas.String }),
+
+  /** Which weak spots are offline: JSON, seconds until each is back (0: online), numbered as in src/boss.ts. */
+  spots: Schemas.Map({ json: Schemas.String }),
 
   /**
    * Who has escaped aboard the dropship this round, as JSON ({ ids: [addresses], of: how

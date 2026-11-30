@@ -1,13 +1,14 @@
-import { engine, Entity, Transform, GltfContainer, Animator, ColliderLayer } from '@dcl/sdk/ecs'
-import { Vector3, Quaternion } from '@dcl/sdk/math'
+import { engine, Entity, Transform, GltfContainer, Animator, ColliderLayer, MeshCollider, MeshRenderer, Material } from '@dcl/sdk/ecs'
+import { Vector3, Quaternion, Color4 } from '@dcl/sdk/math'
 import { FLOOR_TOP, CENTER } from './floor'
 import { buildSearchlight, updateSearchlight, spottedPlayers, setPursuing, setSearchlightOn } from './searchlight'
 import { wreckArm, restoreArm, Piece } from './wreck'
-import { canPlace, moveModule, allModules, moduleWorldPose, routeCount, getModule, Module, MODEL_FLIP, R_DECK, R_WALL, cancelClimb, strandsNeighbour } from './modules'
-import { isHeadless, isLeader, myId, playerPosition } from './sync'
+import { canPlace, moveModule, allModules, moduleWorldPose, routeCount, getModule, Module, MODEL_FLIP, R_DECK, R_WALL, cancelClimb, strandsNeighbour, spinFloor, spinTime, RING_LEVELS, MAX_LEVEL } from './modules'
+import { isHeadless, isLeader, myId, playerPosition, scenePlayers } from './sync'
 import { movePlayerTo } from '~system/RestrictedActions'
-import { AGGRO, BOSS, CLIMB, COLLISION, GRAB, PLATFORM_MOVES, SEARCH } from './config'
+import { AGGRO, BOSS, CAROUSEL, CLIMB, COLLISION, GRAB, PLATFORM_MOVES, SEARCH, SPECIAL } from './config'
 import { sharedNow } from './clock'
+import { playSound } from './sound'
 
 // ============================================================================================
 // The robotic arm boss, assembled from jointed parts (blender/robot_arm_boss.py exports them to
@@ -58,13 +59,19 @@ function joint(parent: Entity | undefined, position: Vector3) {
 // ------------------------------------------------------------------ what a shot can hit
 // Every piece of the arm is a target. Shots hit the visible meshes (the pointer layer), so the
 // weapons can tell from the entity they struck which zone it was: the armoured arm, the hand, or
-// one of the glowing cores let into the hand (blender/weapons.py models the core).
+// a weak spot: one of the glowing cores let into the hand (blender/weapons.py models the core), or
+// one of the red eyes and vents modelled into the arm (EYE_SPOTS). Nine in all.
 export type HitZone = 'arm' | 'hand' | 'weak'
 const zones = new Map<Entity, HitZone>()
 
-/** Which part of the boss is this entity, if any? */
+/** Which part of the boss is this entity, if any? A weak spot that is offline counts as plain armour. */
 export function bossZone(entity: Entity): HitZone | undefined {
-  return zones.get(entity)
+  const zone = zones.get(entity)
+  if (zone === 'weak') {
+    const i = spotIndex.get(entity)
+    if (i !== undefined && spotOffline(i)) return spotBase(i)
+  }
+  return zone
 }
 
 // Cores, in the wrist's own frame: +Y runs along the fingers, the palm faces +Z, the back of the
@@ -78,6 +85,11 @@ const WEAK_SPOTS: { at: Vector3; yaw: number; size: number }[] = [
 
 function buildWeakSpots(wrist: Entity) {
   for (const spot of WEAK_SPOTS) {
+    // its shutter: a dark cap that takes the glowing core's place while it is offline
+    const shutter = engine.addEntity()
+    Transform.create(shutter, { parent: wrist, position: spot.at, scale: Vector3.Zero() })
+    MeshRenderer.setSphere(shutter)
+    Material.setPbrMaterial(shutter, SHUTTER)
     const e = engine.addEntity()
     Transform.create(e, {
       parent: wrist,
@@ -92,6 +104,152 @@ function buildWeakSpots(wrist: Entity) {
     })
     zones.set(e, 'weak')
     pieces.push({ entity: e, src: 'assets/models/weapons/weak_core.gltf', kind: 'core' })
+    spotIndex.set(e, spotViews.length)
+    spotViews.push({ glow: e, shutter, size: Vector3.create(spot.size * 0.8, spot.size * 0.8, spot.size * 0.8), glowSize: Vector3.create(spot.size, spot.size, spot.size), shown: true })
+  }
+}
+
+// The red sensor eyes and heat vents modelled into the arm (blender/robot_arm_boss.py, the "Eye"
+// material) are weak spots too, so that everything glowing red on the arm takes the extra damage.
+// The models are one mesh per part, so each glow gets an invisible hit box a little bigger than it,
+// placed in its joint's frame. MODEL_FLIP cancels the engine's half turn of the models, so a
+// joint's frame is the model's own glTF frame: the positions are read straight from the models.
+// BOSS.eyesFlipZ turns them all to the other side, if the turret's eye ever does not count.
+type EyeSpot = { joint: 'turret' | 'elbow' | 'wrist'; at: [number, number, number]; size: [number, number, number] }
+const EYE_SPOTS: EyeSpot[] = [
+  { joint: 'turret', at: [0, 2.4, -9.0], size: [3.0, 3.0, 1.2] }, // the turret's big eye
+  { joint: 'elbow', at: [0, 18.8, -2.8], size: [1.7, 1.7, 0.9] }, // the eye at the elbow
+  { joint: 'wrist', at: [0, 2.3, 2.0], size: [3.6, 2.6, 1.0] }, // the sensor cluster on the palm: one big eye, two small
+  { joint: 'wrist', at: [4.35, 4.28, 0.55], size: [0.9, 6.2, 0.9] }, // the heat vents down each side of the palm
+  { joint: 'wrist', at: [-4.35, 4.28, 0.55], size: [0.9, 6.2, 0.9] }
+]
+
+function buildEyeSpots(joints: { turret: Entity; elbow: Entity; wrist: Entity }) {
+  const z = BOSS.eyesFlipZ ? -1 : 1
+  for (const spot of EYE_SPOTS) {
+    const e = engine.addEntity()
+    Transform.create(e, {
+      parent: joints[spot.joint],
+      position: Vector3.create(spot.at[0], spot.at[1], spot.at[2] * z),
+      scale: Vector3.create(...spot.size)
+    })
+    MeshCollider.setBox(e, ColliderLayer.CL_POINTER) // shots only: nobody bumps into it
+    zones.set(e, 'weak')
+    // its shutter: an armour plate that slams over the glow while it is offline
+    const shutter = engine.addEntity()
+    const size = Vector3.create(spot.size[0] * 1.04, spot.size[1] * 1.04, spot.size[2] * 1.04)
+    Transform.create(shutter, { parent: joints[spot.joint], position: Vector3.create(spot.at[0], spot.at[1], spot.at[2] * z), scale: Vector3.Zero() })
+    MeshRenderer.setBox(shutter)
+    Material.setPbrMaterial(shutter, SHUTTER)
+    spotIndex.set(e, spotViews.length)
+    spotViews.push({ shutter, size, shown: true })
+  }
+}
+
+// ------------------------------------------------------------------ weak spots burning out
+// Each weak spot can take BOSS.spotHealth damage before it overloads and goes offline for
+// BOSS.spotOffline seconds: its glow goes dark under a shutter and it counts as plain armour, so
+// players have to move round the arm rather than hold one spot. The damage it has taken drains
+// away again when it is left alone. The server keeps the count (spotHit) and tells every scene
+// which spots are offline (the 'spots' message), so all players see the same ones shut.
+// The spots are numbered: the four cores (WEAK_SPOTS) first, then the eyes and vents (EYE_SPOTS).
+const SPOT_COUNT = WEAK_SPOTS.length + EYE_SPOTS.length
+const SHUTTER = { albedoColor: Color4.create(0.09, 0.09, 0.1, 1), metallic: 0.85, roughness: 0.45 }
+type SpotView = { glow?: Entity; glowSize?: Vector3; shutter: Entity; size: Vector3; shown: boolean }
+const spotViews: SpotView[] = [] // in the scenes: what each spot looks like
+const spotIndex = new Map<Entity, number>() // in the scenes: the entity shots hit, to its number
+const spotHeat: number[] = new Array(SPOT_COUNT).fill(0) // on the server: damage taken lately
+const spotOff: number[] = new Array(SPOT_COUNT).fill(0) // shared-clock second it comes back online (0: online)
+let spotsDirty = true
+
+/** What a spot counts as while it is offline: the hand for the hand's spots, armour for the rest. */
+function spotBase(i: number): HitZone {
+  if (i < WEAK_SPOTS.length) return 'hand'
+  return EYE_SPOTS[i - WEAK_SPOTS.length].joint === 'wrist' ? 'hand' : 'arm'
+}
+
+function spotOffline(i: number): boolean {
+  return spotOff[i] > sharedNow()
+}
+
+/** Which weak spot a shot struck (its number), if it struck one that is online. */
+export function weakSpotIndex(entity: Entity): number | undefined {
+  const i = spotIndex.get(entity)
+  return i === undefined || spotOffline(i) ? undefined : i
+}
+
+/** How many weak spots are online right now, of how many. */
+export function weakSpotsOnline(): { on: number; of: number } {
+  let on = 0
+  for (let i = 0; i < SPOT_COUNT; i++) if (!spotOffline(i)) on++
+  return { on, of: SPOT_COUNT }
+}
+
+/** Server: a player's shots did this much damage to weak spot i. */
+export function spotHit(i: number, damage: number) {
+  if (!isLeader() || !(i >= 0 && i < SPOT_COUNT) || !(damage > 0) || spotOffline(i)) return
+  if (phase === 'spin' && SPECIAL.invulnerable) return
+  spotHeat[i] += damage
+  if (spotHeat[i] >= BOSS.spotHealth) {
+    spotHeat[i] = 0
+    spotOff[i] = sharedNow() + BOSS.spotOffline
+    spotsDirty = true
+    console.log('[SERVER] weak spot ' + i + ' overloaded: offline for ' + BOSS.spotOffline + ' s')
+  }
+}
+
+function resetSpots() {
+  spotHeat.fill(0)
+  spotOff.fill(0)
+  spotsDirty = true
+}
+
+/** Server: the damage drains away, and offline spots come back. */
+function stepSpots(dt: number) {
+  const now = sharedNow()
+  for (let i = 0; i < SPOT_COUNT; i++) {
+    spotHeat[i] = Math.max(0, spotHeat[i] - BOSS.spotHealth * BOSS.spotDrain * dt)
+    if (spotOff[i] && spotOff[i] <= now) {
+      spotOff[i] = 0
+      spotsDirty = true
+    }
+  }
+}
+
+/** Server: the offline spots as they go out in the 'spots' message: seconds until each is back (0: online). */
+export function spotsWire(): string {
+  const now = sharedNow()
+  return JSON.stringify(spotOff.map((t) => (t > now ? Math.round((t - now) * 10) / 10 : 0)))
+}
+
+export function takeSpotsDirty(): boolean {
+  const was = spotsDirty
+  spotsDirty = false
+  return was
+}
+
+/** Scene: the server's 'spots' message has arrived. */
+export function applySpots(json: string) {
+  try {
+    const left = JSON.parse(json) as number[]
+    if (!Array.isArray(left)) return
+    const now = sharedNow()
+    for (let i = 0; i < SPOT_COUNT && i < left.length; i++) spotOff[i] = left[i] > 0 ? now + Number(left[i]) : 0
+  } catch {
+    // a message this scene cannot read: keep what it had
+  }
+}
+
+/** Scene: show each spot glowing, or shut. */
+function showSpots() {
+  for (let i = 0; i < spotViews.length; i++) {
+    const v = spotViews[i]
+    const on = !spotOffline(i)
+    if (on === v.shown) continue
+    v.shown = on
+    Transform.getMutable(v.shutter).scale = on ? Vector3.Zero() : v.size
+    if (v.glow && v.glowSize) Transform.getMutable(v.glow).scale = on ? v.glowSize : Vector3.Zero()
+    playSound(on ? 'power_up' : 'overheat', { volume: on ? 0.35 : 0.8 })
   }
 }
 
@@ -146,6 +304,7 @@ export function spawnBoss() {
   })
   buildSearchlight(wrist)
   buildWeakSpots(wrist)
+  buildEyeSpots({ turret, elbow, wrist })
   engine.addSystem(bossStep)
   return base
 }
@@ -162,7 +321,7 @@ function applyPose(p: ArmPose) {
   Transform.getMutable(rig.turret).rotation = Quaternion.fromEulerDegrees(0, p.T, 0)
   Transform.getMutable(rig.shoulder).rotation = Quaternion.fromEulerDegrees(p.S, 0, 0)
   Transform.getMutable(rig.elbow).rotation = Quaternion.fromEulerDegrees(p.E, 0, 0)
-  Transform.getMutable(rig.wrist).rotation = Quaternion.fromEulerDegrees(p.W, 0, 0)
+  Transform.getMutable(rig.wrist).rotation = Quaternion.multiply(Quaternion.fromEulerDegrees(p.W, 0, 0), Quaternion.fromEulerDegrees(0, spinDeg, 0))
   const each = Math.max(0, Math.min(TELE_MAX, p.ext / 3))
   Transform.getMutable(rig.tele[0]).position = Vector3.create(0, TELE1_BASE + each, 0)
   Transform.getMutable(rig.tele[1]).position = Vector3.create(0, each, 0)
@@ -277,7 +436,7 @@ const GRAB_DIST = R_DECK - 1.5 // fingertips this far from the centre: just in f
 // with the wall at the portal's edge the hand reaches every level, top included
 const BOSS_MAX_LEVEL = CLIMB.topLevel
 
-type Phase = 'idle' | 'reach' | 'grab' | 'carry' | 'release' | 'return' | 'down'
+type Phase = 'idle' | 'reach' | 'grab' | 'carry' | 'release' | 'return' | 'down' | 'spin'
 type Mode = 'module' | 'player'
 let phase: Phase = 'idle'
 let mode: Mode = 'module'
@@ -292,6 +451,122 @@ let dest = { bay: 0, level: 0 }
 let from: ArmPose = restPose(0)
 let current: ArmPose = restPose(0)
 let carryStep = 0
+
+// ------------------------------------------------------------------ the special attack
+// Every SPECIAL.every of its health lost (10%), the arm overloads: it clenches its fist, raises
+// it and spins it, and does one of its special attacks (SPECIAL.attacks, taking turns). The
+// shuffle: part way through, SPECIAL.share of the wall's movable pieces (80%) tear out and land
+// somewhere else, all at once. The carousel: every floor turns round the wall, one after another,
+// clockwise and anticlockwise in turn (CAROUSEL; spinFloor in modules.ts). For the shuffle: It follows the same rules as any other move, so the climb
+// always stays possible, and nobody standing on a piece has it pulled from under them. If the
+// arm is holding someone when a mark is passed, it finishes with them first.
+let spinDeg = 0 // the fist's turn about its own axis, on top of the pose
+let nextSpecialAt = SPECIAL.every // share of its health lost at which the next one comes
+let specialQueued = false
+let shuffleQueue: Module[] = [] // the pieces still to try in this attack's shuffle, in random order
+let shuffleGoal = 0
+let shuffleMoved = 0
+
+type Attack = 'shuffle' | 'carousel'
+let attack: Attack = 'shuffle' // the special attack under way (sent to scenes in the boss message's mode while it lasts)
+let attacksDone = Math.floor(Math.random() * 2) // which of SPECIAL.attacks comes next
+// the carousel: each floor's turn, when it is due (seconds into the attack) and which way
+let floors: { ring: number; dir: 1 | -1; at: number; done: boolean }[] = []
+let carouselEnd = 0
+
+/** Is the arm in the middle of its special attack? */
+export function isSpinning(): boolean {
+  return phase === 'spin'
+}
+
+/** Which special attack is under way, if one is. */
+export function specialAttack(): Attack | undefined {
+  return phase === 'spin' ? attack : undefined
+}
+
+function resetSpecial() {
+  nextSpecialAt = SPECIAL.every
+  specialQueued = false
+  attacksDone = Math.floor(Math.random() * SPECIAL.attacks.length)
+}
+
+/** The pose it strikes for the special attack: fist raised high, the turret turning (faster while it drives the floors round). */
+function spinPose(): ArmPose {
+  return { T: from.T + phaseT * (attack === 'carousel' ? CAROUSEL.turretTurn : SPECIAL.turretTurn), S: 6, E: 28, W: 8, ext: 6 }
+}
+
+/** Server: the carousel begins. Every floor gets a moment to turn, in a random order, each the other way from the one before. */
+function startCarousel() {
+  // every floor but the bottom one: that hangs right outside the blast gates (the lab's among
+  // them), and turned it would leave walkways across them
+  const rings = RING_LEVELS.filter((r) => r > RING_LEVELS[0] && r + 2 <= MAX_LEVEL)
+  for (let i = rings.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[rings[i], rings[j]] = [rings[j], rings[i]]
+  }
+  const first: 1 | -1 = Math.random() < 0.5 ? 1 : -1
+  floors = rings.map((ring, i) => ({ ring, dir: (i % 2 ? -first : first) as 1 | -1, at: CAROUSEL.startAt + i * CAROUSEL.stagger, done: false }))
+  carouselEnd = CAROUSEL.startAt + Math.max(0, rings.length - 1) * CAROUSEL.stagger + CAROUSEL.turnTime + 0.5
+}
+
+/** Server: start each floor turning when its moment comes. */
+function stepCarousel() {
+  for (const f of floors) {
+    if (f.done || phaseT < f.at) continue
+    f.done = true
+    const k = spinFloor(f.ring, f.dir, CAROUSEL.turnTime, CAROUSEL.turnMin, CAROUSEL.turnMax)
+    if (k) carouselEnd = Math.max(carouselEnd, phaseT + spinTime(CAROUSEL.turnTime, k, CAROUSEL.turnMax) + 0.5) // a long turn keeps the attack going
+    console.log(`[SERVER] carousel: floor on ring ${f.ring} turned ${k} bays`)
+  }
+}
+
+/** Is anyone standing on (or climbing) this piece? */
+function someoneOn(mod: Module): boolean {
+  const seen = moduleWorldPose(mod)
+  const top = mod.y + (mod.kind === 'walkway' || mod.kind === 'platform' ? 2.5 : (mod.span + 1) * 6.2)
+  for (const p of scenePlayers()) {
+    const dx = p.pos.x - CENTER
+    const dz = p.pos.z - CENTER
+    let d = Math.atan2(dz, dx) - seen.angle
+    d = Math.atan2(Math.sin(d), Math.cos(d))
+    const r = Math.hypot(dx, dz)
+    if (Math.abs(d) < (7 * Math.PI) / 180 && r > R_DECK - 4 && p.pos.y > mod.y - 1 && p.pos.y < top) return true
+  }
+  return false
+}
+
+/** Server: the special attack's shuffle begins: SPECIAL.share of the movable pieces, in random order. */
+function startShuffle() {
+  const pieces = allModules().filter((m) => !m.fixed && m.level <= BOSS_MAX_LEVEL)
+  for (let i = pieces.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[pieces[i], pieces[j]] = [pieces[j], pieces[i]]
+  }
+  shuffleQueue = pieces
+  shuffleGoal = Math.round(pieces.length * SPECIAL.share)
+  shuffleMoved = 0
+}
+
+/**
+ * Server: the shuffle goes on, a wave of pieces tearing out over SPECIAL.shuffleSpread seconds
+ * rather than all on one frame. `k` is how far through the wave it is (0 to 1): by then this
+ * share of the goal should have moved.
+ */
+function stepShuffle(k: number) {
+  const due = Math.min(shuffleGoal, Math.ceil(shuffleGoal * k))
+  while (shuffleMoved < due && shuffleQueue.length) {
+    const mod = shuffleQueue.shift()!
+    if (mod.moving || !movable(mod) || someoneOn(mod)) continue
+    const to = findDestination(mod, 1)
+    const time = SPECIAL.moveMin + Math.random() * (SPECIAL.moveMax - SPECIAL.moveMin)
+    if (to && moveModule(mod, to.bay, to.level, time)) shuffleMoved++
+  }
+  if (k >= 1 && shuffleQueue.length + shuffleMoved > 0) {
+    console.log('[SERVER] special attack: moved ' + shuffleMoved + ' pieces (aimed for ' + shuffleGoal + ')')
+    shuffleQueue = []
+    shuffleGoal = 0
+  }
+}
 
 function randomMoveDelay() {
   return MOVE_EVERY_MIN + Math.random() * (MOVE_EVERY_MAX - MOVE_EVERY_MIN)
@@ -486,6 +761,8 @@ export function setBossFighting(on: boolean) {
 /** Server only: the door is opening. Full health, sized for the players who are here. */
 export function startBossFight(players: number) {
   if (!isLeader()) return
+  resetSpots()
+  resetSpecial()
   health.max = healthFor(players)
   health.hp = health.max
   healthDirty = true
@@ -506,6 +783,8 @@ export function reinforceBoss(joined: number) {
 /** Server only: a new round. A beaten arm powers back up at full health, and old grudges are forgotten. */
 export function reviveBoss() {
   if (!isLeader()) return
+  resetSpots()
+  resetSpecial()
   health.hp = health.max > 0 ? health.max : BOSS.health
   healthDirty = true
   threat.clear()
@@ -554,10 +833,16 @@ export function zoneDamage(zone: HitZone, damage: number) {
  */
 export function damageBoss(amount: number, by?: string) {
   if (!isLeader() || !fighting || phase === 'down' || !(amount > 0)) return
+  if (phase === 'spin' && SPECIAL.invulnerable) return // overloading: nothing gets through
   if (by && playerPosition(by) && !inArena(by)) return // known to be in the lab (someone whose place is not known still counts)
   health.hp = Math.max(0, health.hp - amount)
   healthDirty = true
   if (by) threat.set(by, (threat.get(by) ?? 0) + amount)
+  const lost = 1 - health.hp / Math.max(1, health.max)
+  while (lost >= nextSpecialAt - 1e-6 && nextSpecialAt < 1 - 1e-6) {
+    specialQueued = true // several marks at once (a rocket) still make one attack
+    nextSpecialAt += SPECIAL.every
+  }
 }
 
 /** The limp pose it hangs in once beaten: forearm folded down, hand dangling open. */
@@ -609,7 +894,7 @@ export function applyBossWire(json: string) {
   }
 }
 
-const PHASE_CLIP: Partial<Record<Phase, HandClip>> = { idle: 'Idle', reach: 'Open', grab: 'Grab', release: 'Release', down: 'Release' }
+const PHASE_CLIP: Partial<Record<Phase, HandClip>> = { idle: 'Idle', reach: 'Open', grab: 'Grab', release: 'Release', down: 'Release', spin: 'Clench' }
 
 /** Hide everything from the turret up (it is in pieces), or put it back. The base stays either way. */
 function showArm(on: boolean) {
@@ -633,6 +918,10 @@ function enter(next: Phase) {
   setPursuing(mode === 'player' && (next === 'reach' || next === 'grab' || next === 'carry'))
   const clip = PHASE_CLIP[next]
   if (clip) playHandClip(clip)
+  if (next === 'spin' && was !== 'spin' && !isHeadless()) {
+    playSound('power_up', { pitch: 0.55, volume: 1 })
+    playSound('clamp', { volume: 1 })
+  }
   if (next === 'idle') {
     target = undefined
     victim = ''
@@ -648,7 +937,7 @@ function go(next: Phase) {
     e: EPOCH,
     seq: bossSeq,
     phase: next,
-    mode,
+    mode: next === 'spin' ? attack : mode, // during a special attack: which one
     targetId: target?.id ?? 0,
     victim,
     caught: [caughtAt.x, caughtAt.y, caughtAt.z],
@@ -657,7 +946,8 @@ function go(next: Phase) {
   bossDirty = true
 }
 
-const PHASES: Phase[] = ['idle', 'reach', 'grab', 'carry', 'release', 'return', 'down']
+// Order matters: a phase travels as its name, but new ones only ever go on the end.
+const PHASES: Phase[] = ['idle', 'reach', 'grab', 'carry', 'release', 'return', 'down', 'spin']
 
 /** Scenes: pick up the server's latest phase change. */
 function followLeader() {
@@ -667,13 +957,14 @@ function followLeader() {
   bossSeq = s.seq
   bossEpoch = s.e
   mode = s.mode === 'player' ? 'player' : 'module'
+  if (s.phase === 'spin') attack = s.mode === 'carousel' ? 'carousel' : 'shuffle'
   target = getModule(s.targetId)
   victim = s.victim
   caughtAt = Vector3.create(s.caught[0], s.caught[1], s.caught[2])
   dest = { bay: s.dest[0], level: s.dest[1] }
   const known = mode === 'player' ? !!victim : !!target
   const next = PHASES.indexOf(s.phase as Phase) >= 0 ? (s.phase as Phase) : 'return'
-  enter(known || next === 'idle' || next === 'return' || next === 'down' ? next : 'return')
+  enter(known || next === 'idle' || next === 'return' || next === 'down' || next === 'spin' ? next : 'return')
 }
 
 /** Is the boss holding this player right now? (Being carried must not count as reaching a checkpoint.) */
@@ -698,6 +989,8 @@ export function bossStep(dt: number) {
   phaseT += dt
   const leader = isLeader() // the server
   if (!leader) followLeader()
+  if (leader) stepSpots(dt)
+  else showSpots()
 
   // ---- pose for the current phase (the same on the server and in every scene)
   const playerMode = mode === 'player'
@@ -723,7 +1016,13 @@ export function bossStep(dt: number) {
     case 'down':
       current = lerpPose(from, downPose(), Math.min(1, phaseT / BOSS.collapseTime))
       break
+    case 'spin':
+      current = lerpPose(from, spinPose(), Math.min(1, phaseT / SPECIAL.raiseTime))
+      break
   }
+  // the fist spins up to speed in its first second and keeps spinning to the end of the attack
+  if (phase === 'spin') spinDeg = (spinDeg + SPECIAL.spinSpeed * Math.min(1, phaseT) * dt) % 360
+  else spinDeg = 0
   applyPose(current)
   const grabbing = phase === 'reach' || phase === 'grab' || phase === 'carry' || phase === 'release'
   setHandSolid(COLLISION.hand && !(COLLISION.handGhostWhileGrabbing && grabbing))
@@ -738,11 +1037,24 @@ export function bossStep(dt: number) {
     go('down') // beaten: whatever it was doing, it stops (a player in its hand is simply let go)
     return
   }
+  // the special attack, when it is due and the arm is not holding anyone
+  // (not while it has someone: grab, carry and release run their course first)
+  if (specialQueued && fighting && (phase === 'idle' || phase === 'return' || phase === 'reach')) {
+    specialQueued = false
+    attack = SPECIAL.attacks[attacksDone++ % SPECIAL.attacks.length] ?? 'shuffle'
+    if (attack === 'carousel') startCarousel()
+    else startShuffle()
+    mode = 'module'
+    target = undefined
+    victim = ''
+    go('spin')
+    return
+  }
   switch (phase) {
     case 'idle':
       // always searching: whoever is hurting it comes first, then anyone the light has caught, otherwise the odd platform move
       if (fighting && phaseT > SPOT_REACT && (pickAttacker() || pickSpotted())) go('reach') // between fights it searches but goes for nobody
-      else if (phaseT > nextMoveAt && pickPlatformMove()) go('reach')
+      else if (PLATFORM_MOVES.armEnabled && phaseT > nextMoveAt && pickPlatformMove()) go('reach')
       break
     case 'reach':
       // reaching for a platform when somebody starts hurting it: it turns on them instead
@@ -782,5 +1094,14 @@ export function bossStep(dt: number) {
       break
     case 'down':
       break // it stays down until round.ts starts a new round (reviveBoss)
+    case 'spin':
+      if (attack === 'carousel') {
+        stepCarousel()
+        if (phaseT >= carouselEnd) go('return')
+        break
+      }
+      if (phaseT >= SPECIAL.shuffleAt && (shuffleGoal > 0 || shuffleQueue.length)) stepShuffle(Math.min(1, (phaseT - SPECIAL.shuffleAt) / SPECIAL.shuffleSpread))
+      if (phaseT >= SPECIAL.spinTime) go('return')
+      break
   }
 }

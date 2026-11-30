@@ -26,9 +26,9 @@ RIG = os.path.abspath(argv[0] if argv else "blender/avatar_rig_emote.glb")
 OUT = os.path.abspath(argv[1] if len(argv) > 1 else "assets/emotes")
 
 FPS = 30
-FRAMES = 18                  # one loop: 0.6 s
+FRAMES = 12                  # one loop: 0.4 s
 LOOP = FRAMES / FPS
-STRIDE = 1.02                # metres climbed per loop -> 1.7 m/s
+STRIDE = 1.02                # metres climbed per loop -> 2.55 m/s
 HALF = STRIDE / 2            # how far a hand or foot slides down the body while it holds on
 
 # the pose, in metres, in the avatar's own space: x = its left, -y = forwards (the ladder), z = up

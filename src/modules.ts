@@ -8,9 +8,12 @@ import {
   pointerEventsSystem,
   InputAction,
   InputModifier,
-  MeshCollider
+  MeshCollider,
+  MeshRenderer,
+  Material,
+  MaterialTransparencyMode
 } from '@dcl/sdk/ecs'
-import { Vector3, Quaternion } from '@dcl/sdk/math'
+import { Vector3, Quaternion, Color4, Color3 } from '@dcl/sdk/math'
 import { movePlayerTo, triggerSceneEmote, stopEmote } from '~system/RestrictedActions'
 import { CENTER } from './floor'
 import { isHeadless } from './sync'
@@ -77,7 +80,7 @@ export type Module = {
   span: number
   /** part of the permanent structure: the boss never moves it */
   fixed?: boolean
-  moving?: { fromBay: number; fromLevel: number; t: number; duration: number; drop?: boolean }
+  moving?: { fromBay: number; fromLevel: number; t: number; duration: number; drop?: boolean; spin?: boolean }
   /** where it is right now (radians around the arena in placement terms, and floor height) */
   angle: number
   y: number
@@ -151,6 +154,9 @@ export function canPlace(kind: ModuleKind, bay: number, level: number, ignoreId?
   // may: its own decks take the place of the ring's in that bay.)
   if (isDeck && (level <= RING_LEVEL || isRing(level) || level > MAX_LEVEL)) return false
   if (!isDeck && (level < RING_LEVEL || level + span > MAX_LEVEL)) return false
+  // a lift stops at the next ring up: it never runs on past it into the floor above, so each
+  // floor (ring to ring) is complete in itself and can turn on its own (spinFloor)
+  if (kind === 'lift' && RING_LEVELS.some((r) => r > level && r < level + span)) return false
   // decks just above the spawn ring would hang in front of the blast gates
   const top = isDeck ? level : level + span
   if (level <= RING_LEVEL + 1 && top >= RING_LEVEL + 1 && blockedByGate(b, RING_LEVEL + 1)) return false
@@ -193,7 +199,8 @@ function refreshRing(keys: string[]) {
     const [b, l] = k.split(':').map(Number)
     if (!isRing(l)) continue
     const have = ringDecks.get(k)
-    if (deckCells.has(k)) {
+    const occupant = deckCells.get(k) // a tower on a floor that is turning: the ring keeps its deck under it
+    if (occupant !== undefined && !modules.get(occupant)?.moving?.spin) {
       if (have !== undefined) {
         engine.removeEntity(have)
         ringDecks.delete(k)
@@ -328,6 +335,7 @@ function placeStep(c: Climb) {
 
 function startClimb(mod: Module, dir: 1 | -1) {
   if (climb || mod.moving) return
+  if (dir > 0 && topSealed && mod.level + 1 >= MAX_LEVEL) return sealBlocked() // the top deck is shut
   const w = moduleWorldPose(mod)
   const y = dir > 0 ? w.y : w.y + LEVEL_H
   const step = engine.addEntity()
@@ -439,6 +447,12 @@ function ladderSystem(dt: number) {
 // A move has three stages: pull the module out from the wall toward the arm, carry it sideways
 // (and up or down) to its new bay, then push it back into the wall.
 const PULL_OUT = 8 // metres pulled toward the arena centre
+/**
+ * Pieces moving at the same time travel at one of three depths out from the wall (6, 8.8 and
+ * 11.6 metres), by id, so that neighbours sliding past each other do not pass through each other.
+ * The same on the server and in every scene.
+ */
+const pullLane = (mod: { id: number }) => 0.75 + 0.35 * (mod.id % 3)
 const LIFT_UP = 2 // and raised a little while it's out
 const PULL_END = 0.3 // fraction of the move spent pulling out ...
 const SLIDE_END = 0.72 // ... then sliding sideways, then pushing back in
@@ -466,14 +480,14 @@ function startDrop(mod: Module, duration: number) {
   mod.moving = { fromBay: mod.bay, fromLevel: mod.level, t: 0, duration, drop: true }
 }
 
-function startMove(mod: Module, bay: number, level: number, duration: number) {
+function startMove(mod: Module, bay: number, level: number, duration: number, spin = false) {
   if (mod.moving) landNow(mod) // a newer move arrived before the last one finished
   release(mod)
   const from = { fromBay: mod.bay, fromLevel: mod.level }
   mod.bay = bay
   mod.level = level
+  mod.moving = { ...from, t: 0, duration, spin }
   claim(mod) // reserve the destination straight away
-  mod.moving = { ...from, t: 0, duration }
 }
 
 function landNow(mod: Module) {
@@ -505,7 +519,10 @@ type WallWire = {
   cells: number[] // id, bay, level for every module
   recent: number[] // the latest moves, oldest first: seq, id, bay (or DROP), level, milliseconds
 }
-const RECENT_MOVES = 8 // how many moves the list holds
+// How many moves the list holds: enough for the arm's special attack, which moves most of the
+// wall within a couple of seconds. (With too short a list, scenes miss moves and snap the whole
+// wall into place instead of showing the pieces travel.)
+const RECENT_MOVES = 120
 const MOVE_FIELDS = 5
 const EPOCH = Date.now()
 let wire: WallWire = { e: 0, seq: 0, cells: [], recent: [] }
@@ -600,7 +617,7 @@ function followWall() {
   if (whole) {
     for (const step of steps) {
       if (step.bay === DROP) startDrop(step.mod, step.duration)
-      else startMove(step.mod, step.bay, step.level, step.duration)
+      else startMove(step.mod, step.bay, step.level, Math.abs(step.duration), step.duration < 0) // a negative time: a floor turning
     }
   } else applyCells(s.cells) // joined late or missed too many moves: jump straight to the current layout
   wallSeq = s.seq
@@ -668,31 +685,99 @@ export function wallStep(dt: number) {
       const c = Math.min(1, Math.max(0, x))
       return c * c * (3 - 2 * c)
     }
-    const out = m.t < SLIDE_END ? ease(m.t / PULL_END) : 1 - ease((m.t - SLIDE_END) / (1 - SLIDE_END))
-    const slide = ease((m.t - PULL_END) / (SLIDE_END - PULL_END))
+    const out = m.spin
+      ? m.t < SPIN_SLIDE_END ? ease(m.t / SPIN_PULL_END) : 1 - ease((m.t - SPIN_SLIDE_END) / (1 - SPIN_SLIDE_END))
+      : m.t < SLIDE_END ? ease(m.t / PULL_END) : 1 - ease((m.t - SLIDE_END) / (1 - SLIDE_END))
+    const slide = m.spin ? ease((m.t - SPIN_PULL_END) / (SPIN_SLIDE_END - SPIN_PULL_END)) : ease((m.t - PULL_END) / (SLIDE_END - PULL_END))
     let a0 = bayAngle(m.fromBay)
     let a1 = bayAngle(mod.bay)
     if (a1 - a0 > Math.PI) a1 -= 2 * Math.PI // go the short way round
     if (a0 - a1 > Math.PI) a1 += 2 * Math.PI
     const tr = Transform.getMutable(mod.entity)
     mod.angle = a0 + (a1 - a0) * slide
-    mod.y = levelY(m.fromLevel) + (levelY(mod.level) - levelY(m.fromLevel)) * slide + LIFT_UP * out
-    mod.pull = PULL_OUT * out
+    mod.y = levelY(m.fromLevel) + (levelY(mod.level) - levelY(m.fromLevel)) * slide + (m.spin ? 0 : LIFT_UP * out)
+    mod.pull = (m.spin ? spinLane(mod.level) : PULL_OUT * pullLane(mod)) * out
     const t = slotTransform(mod.angle, mod.y, mod.pull)
     tr.position = t.position
     tr.rotation = t.rotation
     if (m.t >= 1) {
       mod.moving = undefined
       mod.pull = 0
+      if (m.spin) refreshRing(cellsFor(mod.kind, mod.bay, mod.level, mod.span).deck) // the ring gives way to it now it has landed
     }
   }
+}
+
+// ------------------------------------------------------------------ a floor turning
+// The arm's carousel attack. A "floor" is everything between two ring catwalks: the towers
+// standing on the lower ring, the decks between, and the towers up to the next ring. (Lifts stop
+// at the next ring, so nothing belongs to two floors.) The whole floor comes out from the wall,
+// goes round and goes back in, together, so the climb through it stays whole (the rings above and
+// below are complete circles, and do not move). Players standing on it are carried with it.
+// Out from the wall it passes in front of everything that is not moving, and neighbouring floors
+// (which share a ring: one's tops, the other's feet) come out to different depths, so two floors
+// turning at once never pass through each other. While it is out, the rings fill in behind it.
+const SPIN_PULL_END = 0.22 // fraction of the turn spent coming out from the wall ...
+const SPIN_SLIDE_END = 0.78 // ... then going round, then going back in
+/** How far out from the wall a floor comes while it turns: alternate floors, alternate depths, each deeper than the wall's pieces are deep. */
+const spinLane = (level: number) => (Math.floor((level - RING_LEVEL) / 2) % 2 ? CAROUSEL_DEEP : CAROUSEL_SHALLOW)
+const CAROUSEL_SHALLOW = 7.5
+const CAROUSEL_DEEP = 15
+
+/**
+ * Server: turn the floor that stands on ring `ring` by between turnMin and turnMax bays in
+ * direction `dir` (1 or -1; the other way if that will not fit), over `duration` seconds. Pieces
+ * already on the move stay out of it. Returns the bays it turned (signed), or 0 if it could not.
+ */
+/** Seconds a floor takes to turn `k` bays, if `duration` is the time for `turnMax`, or fewer. */
+export const spinTime = (duration: number, k: number, turnMax: number) => duration * Math.max(1, Math.abs(k) / turnMax)
+
+export function spinFloor(ring: number, dir: 1 | -1, duration: number, turnMin: number, turnMax: number): number {
+  const members = [...modules.values()].filter((m) => !m.fixed && !m.moving && (m.level === ring || m.level === ring + 1))
+  if (!members.length) return 0
+  const home = members.map((m) => m.bay)
+  for (const m of members) release(m)
+  const fits = (k: number) =>
+    members.every((m, i) =>
+      cellsFor(m.kind, home[i] + k, m.level, m.span).deck.every((c) => {
+        const [b, l] = c.split(':').map(Number)
+        return !deckCells.has(key(wrap(b), l)) && !(l === RING_LEVEL + 1 && blockedByGate(wrap(b), l))
+      })
+    )
+  // the turn asked for first, then the other way, then anything short of half way round:
+  // every floor should turn if it can
+  const tries: number[] = []
+  for (const d of [dir, -dir]) for (let n = turnMax; n >= turnMin; n--) tries.push(d * n)
+  for (let n = 1; n < BAYS / 2; n++) for (const d of [dir, -dir]) if (tries.indexOf(d * n) < 0) tries.push(d * n)
+  for (const k of tries) {
+    if (!fits(k)) continue
+    members.forEach((m, i) => (m.bay = wrap(home[i] + k)))
+    for (const m of members) claim(m)
+    if (routeCount(undefined, CLIMB.minRoutes) >= CLIMB.minRoutes) {
+      const time = spinTime(duration, k, turnMax) // a long way round takes longer, at the same speed
+      const touched = new Set<string>()
+      members.forEach((m, i) => {
+        m.moving = { fromBay: home[i], fromLevel: m.level, t: 0, duration: time, spin: true }
+        for (const c of cellsFor(m.kind, home[i], m.level, m.span).deck) touched.add(c)
+        for (const c of cellsFor(m.kind, m.bay, m.level, m.span).deck) touched.add(c)
+      })
+      refreshRing([...touched])
+      for (const m of members) publish(m, m.bay, m.level, -time, encodeCells()) // a negative time tells scenes it is a turn
+      return k
+    }
+    for (const m of members) release(m)
+  }
+  members.forEach((m, i) => (m.bay = home[i]))
+  for (const m of members) claim(m)
+  return 0
 }
 
 // ------------------------------------------------------------------ lifts
 const LIFT_TRAVEL = LIFT.travel // seconds moving
 const LIFT_WAIT = LIFT.wait // seconds parked at each end
 
-function liftSystem() {
+function liftSystem(dt: number) {
+  liftsOpen = topSealed ? 0 : Math.min(1, liftsOpen + dt / 2)
   const now = sharedNow() // shared clock: every player's lifts line up
   for (const mod of modules.values()) {
     if (!mod.car) continue
@@ -705,7 +790,100 @@ function liftSystem() {
     else if (t < 2 * LIFT_WAIT + travel) s = 1
     else s = 1 - (t - 2 * LIFT_WAIT - travel) / travel
     s = s * s * (3 - 2 * s)
+    if (mod.level + mod.span >= MAX_LEVEL) s *= liftsOpen // a lift to the top deck waits at the bottom while it is sealed
     Transform.getMutable(mod.car).position = Vector3.create(0, s * LEVEL_H * mod.span, 0)
+  }
+}
+
+// ------------------------------------------------------------------ the sealed top deck
+// The top ring (MAX_LEVEL), where the extraction door is, is shut until the arm is destroyed: a
+// red containment field hangs just under it all the way round. It is solid, so stairs end in it;
+// ladders up to it will not start; lifts up to it wait at the bottom. Anyone who still gets up
+// there (a jump, a glide) is put back where they last stood below it. round.ts opens it.
+let topSealed = true
+let liftsOpen = 0 // 0 to 1: lifts to the top deck easing back into their run once it opens
+let sealParts: Entity[] = []
+let sealNoticeAt = -99
+let lastBelow: Vector3 | undefined
+let lastBelowAt = 0
+const SEAL_Y = () => levelY(MAX_LEVEL) - 0.7 // the field's middle, just under the top deck
+
+function sealBlocked() {
+  sealNoticeAt = sharedNow()
+}
+
+/** For the HUD: seconds since the player last ran into the sealed top deck. */
+export function sinceTopSealBlocked() {
+  return sharedNow() - sealNoticeAt
+}
+
+export function isTopSealed() {
+  return topSealed
+}
+
+/** round.ts: the top deck is shut unless the arm is destroyed (escape, won). */
+export function setTopSealed(on: boolean) {
+  if (on === topSealed) return
+  topSealed = on
+  for (const e of sealParts) Transform.getMutable(e).scale = on ? sealScale.get(e)! : Vector3.Zero() // at no size it neither shows nor blocks
+}
+const sealScale = new Map<Entity, Vector3>()
+
+function buildTopSeal() {
+  const depth = R_WALL - R_DECK + 1.5
+  const rMid = (R_WALL + R_DECK - 1.5) / 2
+  const width = ((2 * Math.PI * R_WALL) / BAYS) * 1.04
+  const glow = Color3.create(1, 0.12, 0.06)
+  for (let b = 0; b < BAYS; b++) {
+    const angle = (b * 2 * Math.PI) / BAYS
+    const yaw = Quaternion.fromEulerDegrees(0, (-angle * 180) / Math.PI, 0)
+    const at = polar(rMid, angle, SEAL_Y())
+    // solid: local X runs out from the centre, Z along the wall
+    const solid = engine.addEntity()
+    const solidScale = Vector3.create(depth, 0.2, width)
+    Transform.create(solid, { position: at, rotation: yaw, scale: solidScale })
+    MeshCollider.setBox(solid, ColliderLayer.CL_PHYSICS)
+    // seen: a glowing red sheet, seen from below and above
+    const sheet = engine.addEntity()
+    const sheetScale = Vector3.create(depth, width, 1)
+    Transform.create(sheet, { position: Vector3.create(at.x, at.y - 0.12, at.z), rotation: Quaternion.multiply(yaw, Quaternion.fromEulerDegrees(90, 0, 0)), scale: sheetScale })
+    MeshRenderer.setPlane(sheet)
+    Material.setPbrMaterial(sheet, {
+      albedoColor: Color4.create(1, 0.15, 0.08, 0.28),
+      emissiveColor: glow,
+      emissiveIntensity: 1.6,
+      castShadows: false,
+      transparencyMode: MaterialTransparencyMode.MTM_ALPHA_BLEND
+    })
+    sealScale.set(solid, solidScale)
+    sealScale.set(sheet, sheetScale)
+    sealParts.push(solid, sheet)
+  }
+}
+
+/** Every frame while sealed: tell the player when they reach it, and put back anyone who got past it. */
+function topSealSystem() {
+  if (!topSealed) return
+  const me = Transform.getOrNull(engine.PlayerEntity)
+  if (!me) return
+  const p = me.position
+  const r = Math.hypot(p.x - CENTER, p.z - CENTER)
+  if (r < R_DECK - 4) return // out over the arena (the arm has them, or they are falling)
+  const ceiling = SEAL_Y()
+  const now = sharedNow()
+  if (p.y < ceiling - 3) {
+    if (now - lastBelowAt > 0.5) {
+      lastBelow = Vector3.clone(p)
+      lastBelowAt = now
+    }
+    return
+  }
+  if (p.y < ceiling - 2.6) return
+  sealBlocked() // right under it: say why they can go no higher
+  if (p.y > ceiling - 0.3 && lastBelow) {
+    console.log('Top deck sealed: putting the player back below it')
+    cancelClimb()
+    movePlayerTo({ newRelativePosition: lastBelow }).catch(() => {})
   }
 }
 
@@ -737,7 +915,8 @@ function deckHere(b: number, l: number, excludeId?: number) {
   if (l === 0 || isRing(l)) return true
   const id = deckCells.get(key(wrap(b), l))
   if (id === undefined || id === excludeId) return false
-  return !modules.get(id)!.moving
+  const m = modules.get(id)!.moving
+  return !m || !!m.spin // a floor turning lands whole, where it says it is going: it still counts
 }
 
 /** Separate ring-to-top routes (capped at `limit`), optionally pretending one module is gone. */
@@ -768,7 +947,7 @@ export function routeCount(excludeId?: number, limit = 3): number {
     cap.get(u)!.set(v, (cap.get(u)!.get(v) ?? 0) + d)
   }
   for (const m of modules.values()) {
-    if (m.id === excludeId || m.moving || !(m.kind === 'stairs' || m.kind === 'ladder' || m.kind === 'lift')) continue
+    if (m.id === excludeId || (m.moving && !m.moving.spin) || !(m.kind === 'stairs' || m.kind === 'ladder' || m.kind === 'lift')) continue
     const top = m.level + m.span
     // a tower joins the deck at its foot to the deck at its head (both are its own)
     const u = node(m.bay, m.level)
@@ -830,6 +1009,25 @@ function seeded(seed: number) {
 
 const CONNECTORS: ModuleKind[] = ['stairs', 'ladder', 'lift']
 
+/**
+ * The connectors in the order to try them for one step of a climb: a random order weighted by
+ * CLIMB.connectorWeights (ladders most, lifts least), so the first that fits is usually a ladder.
+ * Drawn from the seeded generator, so every player builds the same wall.
+ */
+/**
+ * The kinds of connector to try for the next step of a climb, best first: whichever kind is
+ * furthest behind its share (CLIMB.connectorWeights, 4 ladders : 2 stairs : 1 lift) comes first,
+ * so the wall ends up close to that mix. The others follow in case it will not fit there.
+ */
+function weightedOrder(rand: () => number): ModuleKind[] {
+  const placed: Record<string, number> = {}
+  for (const m of modules.values()) placed[m.kind] = (placed[m.kind] ?? 0) + 1
+  const weight = (k: ModuleKind) => CLIMB.connectorWeights[k as 'stairs' | 'ladder' | 'lift']
+  const behind = (k: ModuleKind) => ((placed[k] ?? 0) + 1) / weight(k)
+  const jitter = new Map(CONNECTORS.map((k) => [k, rand() * 0.001])) // seeded tie-break
+  return [...CONNECTORS].sort((a, b) => behind(a) + jitter.get(a)! - (behind(b) + jitter.get(b)!))
+}
+
 /** Shuffled copy of a list, from the seeded generator. The same on every JavaScript engine. */
 function shuffled<T>(list: readonly T[], rand: () => number): T[] {
   const out = [...list]
@@ -842,6 +1040,12 @@ function shuffled<T>(list: readonly T[], rand: () => number): T[] {
   return out
 }
 
+/** Levels from `level` up to the next ring catwalk above it. */
+function toNextRing(level: number) {
+  const r = RING_LEVELS.find((l) => l > level)
+  return r === undefined ? MAX_LEVEL - level : r - level
+}
+
 /** One complete climb from the ring to the top deck level, starting in `startBay`. */
 function buildRoute(startBay: number, rand: () => number) {
   let bay = startBay
@@ -849,10 +1053,10 @@ function buildRoute(startBay: number, rand: () => number) {
   while (level < MAX_LEVEL) {
     let climbed = false
     for (let tries = 0; tries < 6 && !climbed; tries++) {
-      const order = shuffled(CONNECTORS, rand)
+      const order = weightedOrder(rand)
       for (const kind of order) {
         // lifts climb 1-3 levels; everything else 1
-        const span = kind === 'lift' ? Math.min(1 + Math.floor(rand() * 3), MAX_LEVEL - level) : 1
+        const span = kind === 'lift' ? Math.min(1 + Math.floor(rand() * 3), MAX_LEVEL - level, toNextRing(level)) : 1
         const next = level + span
         // a tower stands in this bay and brings its own decks, so it needs the bay clear above
         if (!placeModule(kind, bay, level, Math.floor(rand() * 2), span)) continue
@@ -919,6 +1123,8 @@ export function buildModules() {
   engine.addSystem(wallStep)
   engine.addSystem(ladderSystem)
   engine.addSystem(liftSystem)
+  buildTopSeal()
+  engine.addSystem(topSealSystem)
   engine.addSystem(shuffleSystem)
 }
 

@@ -529,6 +529,7 @@ function stepCarousel() {
     return
   }
   if (clock < carouselNextAt) return
+  if (allModules().some((m) => m.moving)) return // a piece still in the arm's hand: the floor waits for it to land
   const f = carousel.shift()!
   const k = spinFloor(f.ring, f.dir, CAROUSEL.turnTime, CAROUSEL.turnMin, CAROUSEL.turnMax)
   console.log(`[SERVER] carousel: floor on ring ${f.ring} turned ${k} bays`)
@@ -769,9 +770,11 @@ export function healthFor(players: number) {
 }
 
 /** round.ts: only during a fight does the arm go for players and take damage. */
-export function setBossFighting(on: boolean) {
+export function setBossFighting(on: boolean, clockShare = 1) {
   fighting = on
+  timeShare = clockShare
 }
+let timeShare = 1 // share of the fight's clock still to run (round.ts says so, every frame)
 
 /** Server only: the door is opening. Full health, sized for the players who are here. */
 export function startBossFight(players: number) {
@@ -855,7 +858,11 @@ export function damageBoss(amount: number, by?: string) {
   if (by) threat.set(by, (threat.get(by) ?? 0) + amount)
   const lost = 1 - health.hp / Math.max(1, health.max)
   while (lost >= nextSpecialAt - 1e-6 && nextSpecialAt < 1 - 1e-6) {
-    specialQueued = true // several marks at once (a rocket) still make one attack
+    // Only for players who are beating the clock: the mark at, say, 50% health left only sets
+    // off an attack if more than 50% of the time is left too. Behind the clock, it passes quietly.
+    const healthLeftAtMark = 1 - nextSpecialAt
+    if (!SPECIAL.onlyAheadOfClock || timeShare > healthLeftAtMark) specialQueued = true // several marks at once (a rocket) still make one attack
+    else console.log(`[SERVER] special attack skipped at ${Math.round(healthLeftAtMark * 100)}% health: only ${Math.round(timeShare * 100)}% of the time left`)
     nextSpecialAt += SPECIAL.every
   }
 }
@@ -1070,7 +1077,7 @@ export function bossStep(dt: number) {
     case 'idle':
       // always searching: whoever is hurting it comes first, then anyone the light has caught, otherwise the odd platform move
       if (fighting && phaseT > SPOT_REACT && (pickAttacker() || pickSpotted())) go('reach') // between fights it searches but goes for nobody
-      else if (PLATFORM_MOVES.armEnabled && phaseT > nextMoveAt && pickPlatformMove()) go('reach')
+      else if (PLATFORM_MOVES.armEnabled && phaseT > nextMoveAt && !wallBusy() && pickPlatformMove()) go('reach')
       break
     case 'reach':
       // reaching for a platform when somebody starts hurting it: it turns on them instead

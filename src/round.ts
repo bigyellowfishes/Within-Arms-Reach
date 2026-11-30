@@ -297,7 +297,7 @@ function decide(dt: number) {
 export function roundStep(dt: number) {
   if (isLeader()) decide(dt)
   const s = state
-  setBossFighting(s.phase === 'fight')
+  setBossFighting(s.phase === 'fight', roundHud().left / ROUND.fightTime)
   if (isHeadless()) return // the server has no door and no player
   if (!heard && !isLeader()) return // nothing from the server yet: the door stays as it was built, shut
   if (s.phase === seenPhase && s.round === seenRound) return

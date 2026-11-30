@@ -60,11 +60,14 @@ export const GRAB = {
 }
 
 export const PLATFORM_MOVES = {
-  /** Does the arm pick up a platform now and then while searching? Off: the wall only moves in its special attack (SPECIAL). */
-  armEnabled: false,
-  /** Seconds of searching between the arm's own platform moves: random in this range. */
-  everyMin: 20,
-  everyMax: 40,
+  /**
+   * Does the arm pick up a platform now and then while it has nobody to go for? (Never while a
+   * special attack is still moving the wall: one thing moves at a time.)
+   */
+  armEnabled: true,
+  /** Seconds of searching with nobody found between the arm's own platform moves: random in this range. */
+  everyMin: 8,
+  everyMax: 16,
   /** Seconds a platform spends in the hand on its way to a new spot. */
   moveTime: 6,
   /**
@@ -99,6 +102,11 @@ export const SPECIAL = {
   /** Degrees a second the fist spins at full speed, and the turret turns while it does. */
   spinSpeed: 900,
   turretTurn: 25,
+  /**
+   * Special attacks only for players beating the clock: the mark at N% health left only sets one
+   * off if more than N% of the fight's time is left as well. false: every mark does.
+   */
+  onlyAheadOfClock: true,
   /** The arm takes no damage for the first `invulnerableTime` seconds of a special attack (its weak spots do not burn either). */
   invulnerable: true,
   invulnerableTime: 3,
@@ -404,7 +412,7 @@ export const WEAPONS: Record<WeaponKind, WeaponSpec> = {
   },
   scatter: {
     name: 'Scatter Gun', model: 'assets/models/weapons/gun_scatter.gltf', color: [1.0, 0.55, 0.08],
-    mode: 'semi', damage: 9, interval: 0.85, pellets: 8, spread: 4.5, range: 70, falloff: [25, 70],
+    mode: 'semi', damage: 9, interval: 0.85, pellets: 8, spread: 2.5, range: 200,
     heat: 0.2, cooling: 0.3, middle: [0.002, 0.142], muzzle: [0.066, 0.68], clip: 0.78, view: [0.14, -0.19, 0.3], aim: [0, -0.127, 0.22]
   },
   launcher: {
@@ -415,7 +423,7 @@ export const WEAPONS: Record<WeaponKind, WeaponSpec> = {
   },
   beam: {
     name: 'Beam Cutter', model: 'assets/models/weapons/gun_beam.gltf', color: [0.7, 0.25, 1.0],
-    mode: 'beam', damage: 30, interval: 0.1, pellets: 1, spread: 0, range: 120, rampTo: 3, rampTime: 2.5,
+    mode: 'beam', damage: 27, interval: 0.1, pellets: 1, spread: 0, range: 120, rampTo: 3, rampTime: 2.5,
     heat: 0.16, cooling: 0.22, middle: [0.034, 0.169], muzzle: [0.06, 0.71], clip: 0.4, view: [0.17, -0.25, 0.3], aim: [0, -0.2, 0.24]
   }
 }

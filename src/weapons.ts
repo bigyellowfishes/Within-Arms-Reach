@@ -23,7 +23,7 @@ import { playSound, loopSound, varied, SoundName } from './sound'
 //
 //   pulse pistol   one accurate bolt per click
 //   auto rifle     fires while the button is held; runs hot
-//   scatter gun    eight bolts in a cone; strong up close, useless far away
+//   scatter gun    eight bolts in a tight cone; no range limit, the spread does the rest
 //   launcher       one slow, heavy charge per click
 //   beam cutter    a steady beam that does more the longer it stays on the arm
 //

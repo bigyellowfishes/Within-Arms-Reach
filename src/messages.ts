@@ -111,7 +111,13 @@ export const MESSAGES = {
   }),
 
   /** The leaderboard: JSON, the top of most extractions and of the highest scores (src/leaderboard.ts). */
-  board: Schemas.Map({ json: Schemas.String })
+  board: Schemas.Map({ json: Schemas.String }),
+
+  /** A player's audio settings (the menu's AUDIO page), as JSON { master, music, effects }, 0 to 1. */
+  /** Scene to server: keep these for me (saved against the player's address, src/server.ts). */
+  audioSave: Schemas.Map({ json: Schemas.String }),
+  /** Server to one scene: the settings that player saved last time. */
+  audio: Schemas.Map({ json: Schemas.String })
 }
 
 export const room = registerMessages(MESSAGES)

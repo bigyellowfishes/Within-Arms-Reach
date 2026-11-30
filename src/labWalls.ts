@@ -8,6 +8,9 @@ export const LAB_WALLS_MODEL = 'assets/models/lab_walls.glb'
 // What players actually bump into: an invisible shell of the wall face, its columns, plinths, lamp
 // housings and ring beams. Built by blender/colliders.py, checked by blender/check_arena.py.
 export const LAB_WALLS_COLLIDER = 'assets/models/colliders/arena_wall.gltf'
+// The game's logo, sixteen times round the dark bottom wall (one in every other bay between the
+// columns), in cream. Built by blender/wall_logos.py.
+export const WALL_LOGOS_MODEL = 'assets/models/wall_logos.glb'
 
 export function buildLabWalls() {
   // The look of it sits a centimetre and a half low. Its beam round the bottom of the white wall
@@ -21,6 +24,14 @@ export function buildLabWalls() {
     src: LAB_WALLS_MODEL,
     // to look at only: it is single sheets, pipes and lenses, which make poor collision
     visibleMeshesCollisionMask: ColliderLayer.CL_NONE,
+    invisibleMeshesCollisionMask: ColliderLayer.CL_NONE
+  })
+
+  const logos = engine.addEntity()
+  Transform.create(logos, { position: Vector3.create(CENTER, 0, CENTER) })
+  GltfContainer.create(logos, {
+    src: WALL_LOGOS_MODEL,
+    visibleMeshesCollisionMask: ColliderLayer.CL_NONE, // to look at only: shots and players meet the wall behind
     invisibleMeshesCollisionMask: ColliderLayer.CL_NONE
   })
 

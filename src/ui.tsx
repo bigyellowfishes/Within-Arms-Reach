@@ -271,6 +271,25 @@ function stage(children: any, back = 0) {
   ])
 }
 
+// ------------------------------------------------------------------ messages stay up long enough
+// A message on screen stays at least MIN_SHOW seconds, even when what set it off is over sooner
+// (a grab that comes in under two seconds, a warning that flickers): its last frame is kept until
+// then. A different message in the same place takes over at once.
+const MIN_SHOW = 2
+const shownMessages = new Map<string, { id: string; since: number; value: any }>()
+function held<T>(slot: string, id: string | undefined, value: T): T | undefined {
+  const now = Date.now() / 1000
+  const was = shownMessages.get(slot)
+  if (id !== undefined) {
+    if (!was || was.id !== id) shownMessages.set(slot, { id, since: now, value })
+    else was.value = value
+    return value
+  }
+  if (was && now - was.since < MIN_SHOW) return was.value as T
+  shownMessages.delete(slot)
+  return undefined
+}
+
 /** Seconds as m:ss. */
 function clock(seconds: number) {
   const s = Math.max(0, Math.ceil(seconds))
@@ -507,7 +526,7 @@ function padPanel() {
         {T('JUMP PAD', 22, p.charges > 0 ? PAD_COLOR : MUTED, { font: 'display', w: 130 })}
         {pips}
       </UiEntity>
-      {p.nowhere ? T('NO FLOOR THERE', 13, AMBER, { font: 'mono', align: 'middle-right', w: 150 }) : Key('F', 'Throw')}
+      {held('nofloor', p.nowhere ? 'nofloor' : undefined, true) ? T('NO FLOOR THERE', 13, AMBER, { font: 'mono', align: 'middle-right', w: 150 }) : Key('F', 'Throw')}
     </UiEntity>
   )
 }
@@ -539,7 +558,7 @@ function crosshair(scale = 1, mobile = false) {
             {w.hitImmune ? T('OVERLOADING', (mobile ? 18 : 13) * scale, MUTED, { font: 'mono', w: 200 * scale }) : w.hitZone === 'weak' ? T('WEAK SPOT', (mobile ? 18 : 13) * scale, RED_SOFT, { font: 'mono', w: 200 * scale }) : null}
           </UiEntity>
         ) : null}
-        {w.scopeBlocked ? (
+        {held('scope', w.scopeBlocked ? 'scope' : undefined, true) ? (
           <UiEntity uiTransform={{ positionType: 'absolute', position: { left: box / 2 - 300, top: box + 14 }, width: 600 }}>
             {T('STAND STILL TO SCOPE', mobile ? 30 : 16, AMBER, { font: 'mono', w: 600, align: 'middle-center' })}
           </UiEntity>
@@ -550,11 +569,13 @@ function crosshair(scale = 1, mobile = false) {
 }
 
 function huntedOverlay(mobile: boolean) {
-  const left = grabCountdown()
-  if (left === undefined) return null
+  const live = grabCountdown()
+  const kept = held('hunt', live === undefined ? undefined : 'hunt', { left: live ?? 0, piece: isOnTakenPiece() })
+  if (!kept) return null
+  const left = kept.left
   const k = Math.max(0, Math.min(16, Math.round((left / GRAB_REACH_TIME) * 16)))
   const ring = mobile ? 150 : 200
-  const piece = isOnTakenPiece() // it is after the platform under them, not them
+  const piece = kept.piece // it is after the platform under them, not them
   return stage([
     <UiEntity key="v" uiTransform={{ positionType: 'absolute', position: { top: 0, left: 0 }, width: '100%', height: '100%' }} uiBackground={{ texture: { src: `${TEX}vignette.png` }, textureMode: 'stretch' }} />,
     <UiEntity key="f" uiTransform={{ positionType: 'absolute', position: { top: 22, left: 22, right: 22, bottom: 22 }, borderWidth: 3, borderColor: rgba('#FF4A33', 0.85) }} />,
@@ -616,11 +637,12 @@ function alerts(mobile: boolean) {
           : isTopSealed() && sinceTopSealBlocked() < 2.5
             ? { over: (sealedFrom() ?? 0) >= 17 ? 'THE TOP DECK OPENS WHEN THE ARM IS DESTROYED' : 'HIGHER FLOORS OPEN AS THE ARM WEAKENS', big: 'SEALED', color: RED }
             : undefined
-  if (!lines) return null
+  const shown = held('alert', lines?.over, lines)
+  if (!shown) return null
   return stage(
     <UiEntity uiTransform={{ positionType: 'absolute', position: { top: mobile ? 250 : 250, left: 0 }, width: '100%', flexDirection: 'column', alignItems: 'center' }}>
-      {T(lines.over, mobile ? 30 : 18, lines.color, { font: 'mono', align: 'middle-center', w: 1400 })}
-      {T(lines.big, mobile ? 110 : 90, lines.color, { font: 'display', align: 'middle-center', w: 1800, h: mobile ? 124 : 100 })}
+      {T(shown.over, mobile ? 30 : 18, shown.color, { font: 'mono', align: 'middle-center', w: 1400 })}
+      {T(shown.big, mobile ? 110 : 90, shown.color, { font: 'display', align: 'middle-center', w: 1800, h: mobile ? 124 : 100 })}
     </UiEntity>
   )
 }
@@ -968,7 +990,7 @@ function mobileControls(armed: boolean, gun: Color4, inLab: boolean) {
         {/* PAD (F), above FIRE, with its charges */}
         {/* (in the lab too, dimmed: it is never removed, see above) */}
         <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 40, bottom: 300 }, flexDirection: 'row', alignItems: 'center' }}>
-          {T(pad.nowhere && !inLab ? 'NO FLOOR THERE' : '', 24, AMBER, { font: 'mono', w: 260, align: 'middle-right' })}
+          {T(held('nofloor', pad.nowhere && !inLab ? 'nofloor' : undefined, true) ? 'NO FLOOR THERE' : '', 24, AMBER, { font: 'mono', w: 260, align: 'middle-right' })}
           <UiEntity uiTransform={{ margin: { right: 4 } }}>{T(inLab ? '' : `${pad.charges}`, 34, PAD_COLOR, { font: 'mono', w: 30, align: 'middle-right' })}</UiEntity>
           {touchButton('PAD', 150, inLab ? MUTED : PAD_COLOR, false, undefined, undefined, undefined, [InputAction.IA_SECONDARY])}
         </UiEntity>

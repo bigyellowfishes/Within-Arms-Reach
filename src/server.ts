@@ -6,6 +6,20 @@ import { spawnBoss, bossStep, bossWire, takeBossDirty, bossHealth, takeHealthDir
 import { roundStep, roundWire, takeRoundDirty, roundHud, outWire, takeOutDirty } from './round'
 import { SERVER, WEAPONS } from './config'
 import { loadBoard, noteName, noteDamage, boardWire, takeBoardDirty } from './leaderboard'
+import { Storage } from '@dcl/sdk/server'
+import { cleanAudio } from './sound'
+
+const AUDIO_KEY = 'audio'
+
+/** Send a player the audio settings they kept last time, if they kept any. */
+async function sendSavedAudio(from: string) {
+  try {
+    const clean = cleanAudio(await Storage.player.get(from.toLowerCase(), AUDIO_KEY))
+    if (clean) void room.send('audio', { json: JSON.stringify(clean) }, { to: [from] })
+  } catch (e) {
+    console.log('[SERVER] could not read audio settings', e)
+  }
+}
 
 // ============================================================================================
 // The game's server. Runs only on the Decentraland Multiplayer Server (see main() in index.ts),
@@ -74,6 +88,21 @@ export function runServer(): void {
     void room.send('guns', { json: JSON.stringify(guns) }, { to })
     void room.send('out', { json: outWire() }, { to })
     void room.send('board', { json: boardWire() }, { to })
+    void sendSavedAudio(context.from)
+  })
+
+  // A player's audio settings, kept between visits against their address (Storage.player)
+  room.onMessage('audioSave', (data, context) => {
+    const address = context?.from?.toLowerCase()
+    if (!address) return
+    let v: unknown
+    try {
+      v = JSON.parse(data.json)
+    } catch {
+      return
+    }
+    const clean = cleanAudio(v)
+    if (clean) Storage.player.set(address, AUDIO_KEY, clean, { skipIfUnchanged: true }).catch((e) => console.log('[SERVER] could not keep audio settings', e))
   })
 
   room.onMessage('pos', (data, context) => {

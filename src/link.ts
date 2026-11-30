@@ -7,6 +7,7 @@ import { applyBoard } from './leaderboard'
 import { applyBossWire, applyHealth, applySpots, applyEvolve } from './boss'
 import { applyWallWire } from './modules'
 import { SERVER } from './config'
+import { applySavedAudio, takeAudioToSave } from './sound'
 
 // ============================================================================================
 // A player's scene, talking to the Multiplayer Server (src/server.ts).
@@ -32,6 +33,7 @@ export function setupLink() {
   room.onMessage('wall', (d) => applyWallWire(d.json))
   room.onMessage('out', (d) => applyOut(d.json))
   room.onMessage('board', (d) => applyBoard(d.json))
+  room.onMessage('audio', (d) => applySavedAudio(d.json)) // this player's audio settings from last time
 
   // Messages sent before the room connects are queued, so hello can go straight away.
   const greet = () => void room.send('hello', { version: 1, name: myName() })
@@ -39,6 +41,9 @@ export function setupLink() {
   let helloIn = SERVER.helloEvery
   let posIn = 0
   engine.addSystem((dt) => {
+    // audio settings just changed: ask the server to keep them
+    const keep = takeAudioToSave()
+    if (keep) void room.send('audioSave', { json: JSON.stringify(keep) })
     helloIn -= dt
     if (helloIn <= 0) {
       helloIn = SERVER.helloEvery

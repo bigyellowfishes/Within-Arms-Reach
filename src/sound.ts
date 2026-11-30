@@ -50,8 +50,54 @@ export function audioSettings() {
   return audio
 }
 
+// The settings are kept between visits: a change is sent to the server a moment after the last
+// press (src/link.ts), which saves it against the player's address; when they come back the
+// server sends it to them (applySavedAudio). A change they make before it arrives wins.
+let touched = false // the player has changed a setting in this visit
+let saveAt = 0 // Date.now() when the settings are due to be sent to be kept (0: nothing to send)
+
+/** The settings checked: three numbers from 0 to 1, or undefined if this is not that. */
+export function cleanAudio(v: unknown): typeof audio | undefined {
+  if (!v || typeof v !== 'object') return undefined
+  const o = v as Record<string, unknown>
+  const out = { master: 1, music: 1, effects: 1 }
+  for (const k of Object.keys(out) as AudioKind[]) {
+    const x = o[k]
+    if (typeof x !== 'number' || !(x >= 0 && x <= 1)) return undefined
+    out[k] = Math.round(x * 10) / 10
+  }
+  return out
+}
+
+/** The settings, if they have changed and are due to be sent to be kept (once each change). */
+export function takeAudioToSave(): typeof audio | undefined {
+  if (!saveAt || Date.now() < saveAt) return undefined
+  saveAt = 0
+  return { ...audio }
+}
+
+/** The server has sent what this player saved last time (JSON). */
+export function applySavedAudio(json: string) {
+  if (touched) return // they have already set it this visit
+  let v: unknown
+  try {
+    v = JSON.parse(json)
+  } catch {
+    return
+  }
+  const saved = cleanAudio(v)
+  if (!saved) return
+  for (const k of Object.keys(saved) as AudioKind[]) applyAudio(k, saved[k])
+}
+
 /** Change one of the player's audio settings (0 to 1). Sounds already playing follow at once. */
 export function setAudio(kind: AudioKind, value: number) {
+  touched = true
+  saveAt = Date.now() + 800
+  applyAudio(kind, value)
+}
+
+function applyAudio(kind: AudioKind, value: number) {
   audio[kind] = Math.round(Math.max(0, Math.min(1, value)) * 10) / 10
   for (const [name, p] of pools) {
     for (const v of p.voices) {

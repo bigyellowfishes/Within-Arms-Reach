@@ -9,6 +9,7 @@ import { buildModules } from './modules'
 import { setupRespawn } from './respawn'
 import { buildStartRoom } from './startRoom'
 import { setupWeapons } from './weapons'
+import { setupJumpPads } from './jumppad'
 import { setupRound } from './round'
 import { setupSoundscape } from './soundscape'
 import { setupLink } from './link'
@@ -58,6 +59,9 @@ export function main() {
 
     // The five guns, floating over the ring catwalks as pickups, and the shooting itself
     setupWeapons()
+
+    // Jump pads: every player can throw a few, and anyone who steps on one is thrown up
+    setupJumpPads()
 
     // Falling into the portal sends you back to the highest checkpoint ring you have reached
     setupRespawn()

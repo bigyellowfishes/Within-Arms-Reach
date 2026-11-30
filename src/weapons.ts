@@ -8,8 +8,8 @@ import { Vector3, Quaternion, Color3, Color4 } from '@dcl/sdk/math'
 import { isMobile } from '@dcl/sdk/platform'
 import { movePlayerTo } from '~system/RestrictedActions'
 import { CENTER } from './floor'
-import { levelY, isRing, R_WALL } from './modules'
-import { bossZone, damageBoss, zoneDamage, isBossDown, isSpinning, HitZone, weakSpotIndex } from './boss'
+import { levelY, isRing, R_WALL, floorsTurning } from './modules'
+import { bossZone, damageBoss, zoneDamage, isBossDown, isInvulnerable, HitZone, weakSpotIndex } from './boss'
 import { isLeader, myId, scenePlayers } from './sync'
 import { room } from './messages'
 import { WEAPONS, WEAPON_PICKUPS, WEAPON_HANDLING, SPECIAL, WeaponKind, WeaponSpec } from './config'
@@ -341,6 +341,7 @@ let aimLatch = false // the on-screen AIM button: tapped on, tapped off
 /** The on-screen shooting-mode button was tapped (phones have no F key to press). */
 export function toggleShootingMode() {
   if (!mine) return
+  holstered = false
   setRaised(!raised)
 }
 
@@ -379,6 +380,32 @@ let lastY: number | undefined
 // Scoping needs a steady footing: while the player is walking or running the scope stays down
 // (the gun can still be aimed), and it only comes up once they have stood still for a moment.
 let pace = 0 // how fast the player is moving across the ground (metres a second, smoothed)
+
+// Running holsters the gun: faster than WEAPON_HANDLING.holsterSpeed and it goes down (out of
+// shooting mode); once they have slowed under unholsterSpeed for a moment it comes back up by
+// itself. Only a gun that was up and put away by running comes back. Not while a floor is
+// turning (being carried round is not running).
+let holstered = false
+let slowFor = 0
+function holsterWhileRunning(dt: number) {
+  const h = WEAPON_HANDLING
+  if (!h.holsterWhenRunning || floorsTurning()) return
+  if (raised && pace > h.holsterSpeed) {
+    console.log(`[GUNS] holstered: running at ${pace.toFixed(1)} m/s`)
+    setRaised(false)
+    holstered = true
+    slowFor = 0
+    return
+  }
+  if (!holstered || raised) {
+    holstered = false // up again some other way (a new gun comes up by itself)
+    return
+  }
+  slowFor = pace < h.unholsterSpeed ? slowFor + dt : 0
+  if (slowFor < 0.25) return
+  holstered = false
+  setRaised(true)
+}
 let lastXZ: [number, number] | undefined
 let stillFor = 0 // seconds since the player last moved
 let steady = true // still enough to look through a scope
@@ -782,13 +809,13 @@ function landed(zone: HitZone | undefined, damage: number, spot?: number) {
   if (!zone || damage <= 0) return
   if (clock - hitHeard >= 0.07) {
     hitHeard = clock
-    const glance = SPECIAL.invulnerable && isSpinning() // a dull knock off an overloading arm
+    const glance = isInvulnerable() // a dull knock off an overloading arm
     playSound(zone === 'weak' && !glance ? 'hit_weak' : 'hit', { pitch: glance ? 0.6 : varied(0.06) })
   }
   const fresh = hitAge < 0.6
   hitAge = 0
   hitZone = zone
-  hitImmune = SPECIAL.invulnerable && isSpinning()
+  hitImmune = isInvulnerable()
   if (hitImmune) {
     hitDamage = 0 // overloading: the shot glances off (the server would not take it anyway)
     return
@@ -861,7 +888,10 @@ function weaponSystem(dt: number) {
   }
   loopSound('beam_loop', clock - beamHeard < 0.22) // the beam's buzz, for as long as it keeps firing
   if (!mine) return
-  if (inputSystem.isTriggered(InputAction.IA_SECONDARY, PointerEventType.PET_DOWN)) setRaised(!raised)
+  if (inputSystem.isTriggered(InputAction.IA_SECONDARY, PointerEventType.PET_DOWN)) {
+    holstered = false // the player's own choice
+    setRaised(!raised)
+  }
   setAiming(raised && (aimLatch || inputSystem.isPressed(InputAction.IA_MODIFIER)))
   const spec = WEAPONS[mine.kind]
   // a scoped gun: once it is up, the view goes to the scope
@@ -875,6 +905,7 @@ function weaponSystem(dt: number) {
     pace += (now - pace) * Math.min(1, dt * 12)
     stillFor = pace > WEAPON_HANDLING.scopeStillSpeed ? 0 : stillFor + dt
   }
+  holsterWhileRunning(dt)
   aimFor = aiming ? aimFor + dt : 0
   steady = !WEAPON_HANDLING.scopeNeedsStill || stillFor >= WEAPON_HANDLING.scopeSettle
   setScoped(aiming && !!spec.scope && aimFor >= WEAPON_HANDLING.aimTime && steady)

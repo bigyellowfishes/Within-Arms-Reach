@@ -188,7 +188,7 @@ export function weakSpotsOnline(): { on: number; of: number } {
 /** Server: a player's shots did this much damage to weak spot i. */
 export function spotHit(i: number, damage: number) {
   if (!isLeader() || !(i >= 0 && i < SPOT_COUNT) || !(damage > 0) || spotOffline(i)) return
-  if (phase === 'spin' && SPECIAL.invulnerable) return
+  if (isInvulnerable()) return
   spotHeat[i] += damage
   if (spotHeat[i] >= BOSS.spotHealth) {
     spotHeat[i] = 0
@@ -470,13 +470,24 @@ let shuffleMoved = 0
 type Attack = 'shuffle' | 'carousel'
 let attack: Attack = 'shuffle' // the special attack under way (sent to scenes in the boss message's mode while it lasts)
 let attacksDone = Math.floor(Math.random() * 2) // which of SPECIAL.attacks comes next
-// the carousel: each floor's turn, when it is due (seconds into the attack) and which way
-let floors: { ring: number; dir: 1 | -1; at: number; done: boolean }[] = []
-let carouselEnd = 0
+// The carousel: the floors still to turn, in order, and when the next may start (server clock).
+// One floor turns at a time. It runs on after the arm's own part of the attack is over.
+let carousel: { ring: number; dir: 1 | -1 }[] = []
+let carouselNextAt = 0
 
 /** Is the arm in the middle of its special attack? */
 export function isSpinning(): boolean {
   return phase === 'spin'
+}
+
+/** Can the arm be hurt right now? Not for the first SPECIAL.invulnerableTime seconds of a special attack. */
+export function isInvulnerable(): boolean {
+  return SPECIAL.invulnerable && phase === 'spin' && phaseT < SPECIAL.invulnerableTime
+}
+
+/** Server: is the wall still busy with a special attack (a floor to turn, or a piece in the air)? The next one waits for it. */
+function wallBusy(): boolean {
+  return carousel.length > 0 || allModules().some((m) => m.moving)
 }
 
 /** Which special attack is under way, if one is. */
@@ -488,6 +499,7 @@ function resetSpecial() {
   nextSpecialAt = SPECIAL.every
   specialQueued = false
   attacksDone = Math.floor(Math.random() * SPECIAL.attacks.length)
+  carousel = []
 }
 
 /** The pose it strikes for the special attack: fist raised high, the turret turning (faster while it drives the floors round). */
@@ -495,7 +507,7 @@ function spinPose(): ArmPose {
   return { T: from.T + phaseT * (attack === 'carousel' ? CAROUSEL.turretTurn : SPECIAL.turretTurn), S: 6, E: 28, W: 8, ext: 6 }
 }
 
-/** Server: the carousel begins. Every floor gets a moment to turn, in a random order, each the other way from the one before. */
+/** Server: the carousel begins. Every floor gets its turn, one at a time in a random order, each the other way from the one before. */
 function startCarousel() {
   // every floor but the bottom one: that hangs right outside the blast gates (the lab's among
   // them), and turned it would leave walkways across them
@@ -505,19 +517,22 @@ function startCarousel() {
     ;[rings[i], rings[j]] = [rings[j], rings[i]]
   }
   const first: 1 | -1 = Math.random() < 0.5 ? 1 : -1
-  floors = rings.map((ring, i) => ({ ring, dir: (i % 2 ? -first : first) as 1 | -1, at: CAROUSEL.startAt + i * CAROUSEL.stagger, done: false }))
-  carouselEnd = CAROUSEL.startAt + Math.max(0, rings.length - 1) * CAROUSEL.stagger + CAROUSEL.turnTime + 0.5
+  carousel = rings.map((ring, i) => ({ ring, dir: (i % 2 ? -first : first) as 1 | -1 }))
+  carouselNextAt = clock + CAROUSEL.startAt
 }
 
-/** Server: start each floor turning when its moment comes. */
+/** Server, every frame: when the last floor has landed, the next one turns. Stops if the arm is beaten or the fight ends. */
 function stepCarousel() {
-  for (const f of floors) {
-    if (f.done || phaseT < f.at) continue
-    f.done = true
-    const k = spinFloor(f.ring, f.dir, CAROUSEL.turnTime, CAROUSEL.turnMin, CAROUSEL.turnMax)
-    if (k) carouselEnd = Math.max(carouselEnd, phaseT + spinTime(CAROUSEL.turnTime, k, CAROUSEL.turnMax) + 0.5) // a long turn keeps the attack going
-    console.log(`[SERVER] carousel: floor on ring ${f.ring} turned ${k} bays`)
+  if (!carousel.length) return
+  if (!fighting || phase === 'down') {
+    carousel = []
+    return
   }
+  if (clock < carouselNextAt) return
+  const f = carousel.shift()!
+  const k = spinFloor(f.ring, f.dir, CAROUSEL.turnTime, CAROUSEL.turnMin, CAROUSEL.turnMax)
+  console.log(`[SERVER] carousel: floor on ring ${f.ring} turned ${k} bays`)
+  carouselNextAt = clock + (k ? spinTime(CAROUSEL.turnTime, k, CAROUSEL.turnMax) + CAROUSEL.gap : 0)
 }
 
 /** Is anyone standing on (or climbing) this piece? */
@@ -833,7 +848,7 @@ export function zoneDamage(zone: HitZone, damage: number) {
  */
 export function damageBoss(amount: number, by?: string) {
   if (!isLeader() || !fighting || phase === 'down' || !(amount > 0)) return
-  if (phase === 'spin' && SPECIAL.invulnerable) return // overloading: nothing gets through
+  if (isInvulnerable()) return // overloading: nothing gets through
   if (by && playerPosition(by) && !inArena(by)) return // known to be in the lab (someone whose place is not known still counts)
   health.hp = Math.max(0, health.hp - amount)
   healthDirty = true
@@ -1039,7 +1054,8 @@ export function bossStep(dt: number) {
   }
   // the special attack, when it is due and the arm is not holding anyone
   // (not while it has someone: grab, carry and release run their course first)
-  if (specialQueued && fighting && (phase === 'idle' || phase === 'return' || phase === 'reach')) {
+  stepCarousel()
+  if (specialQueued && fighting && !wallBusy() && (phase === 'idle' || phase === 'return' || phase === 'reach')) {
     specialQueued = false
     attack = SPECIAL.attacks[attacksDone++ % SPECIAL.attacks.length] ?? 'shuffle'
     if (attack === 'carousel') startCarousel()
@@ -1095,12 +1111,8 @@ export function bossStep(dt: number) {
     case 'down':
       break // it stays down until round.ts starts a new round (reviveBoss)
     case 'spin':
-      if (attack === 'carousel') {
-        stepCarousel()
-        if (phaseT >= carouselEnd) go('return')
-        break
-      }
-      if (phaseT >= SPECIAL.shuffleAt && (shuffleGoal > 0 || shuffleQueue.length)) stepShuffle(Math.min(1, (phaseT - SPECIAL.shuffleAt) / SPECIAL.shuffleSpread))
+      // the arm's own part lasts SPECIAL.spinTime either way; the carousel's floors carry on turning after
+      if (attack === 'shuffle' && phaseT >= SPECIAL.shuffleAt && (shuffleGoal > 0 || shuffleQueue.length)) stepShuffle(Math.min(1, (phaseT - SPECIAL.shuffleAt) / SPECIAL.shuffleSpread))
       if (phaseT >= SPECIAL.spinTime) go('return')
       break
   }

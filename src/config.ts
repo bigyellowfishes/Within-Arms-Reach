@@ -24,8 +24,13 @@ export const CLIMB = {
   connectorWeights: { ladder: 4, stairs: 2, lift: 1 },
   /** Complete routes from the spawn ring to the top built at start. */
   routes: 6,
-  /** Extra decks scattered round the wall after the routes. Demo: 110 over 14 levels. */
-  extraDecks: 90,
+  /**
+   * Bays a route steps along each ring catwalk before it climbs on. The space this leaves between
+   * one floor's towers and the next is what lets a floor turn (it only moves into empty space).
+   */
+  ringGap: 3,
+  /** Extra decks scattered round the wall after the routes (fewer leaves the floors room to turn). Demo: 110 over 14 levels. */
+  extraDecks: 40,
   /** The arm never takes a piece if that would leave fewer separate routes than this. */
   minRoutes: 2
 }
@@ -94,8 +99,9 @@ export const SPECIAL = {
   /** Degrees a second the fist spins at full speed, and the turret turns while it does. */
   spinSpeed: 900,
   turretTurn: 25,
-  /** The arm takes no damage while it is overloading (its weak spots do not burn either). */
+  /** The arm takes no damage for the first `invulnerableTime` seconds of a special attack (its weak spots do not burn either). */
   invulnerable: true,
+  invulnerableTime: 3,
   /**
    * The special attacks it takes turns with, one after the other each time a mark is passed
    * (which comes first changes from round to round). 'shuffle': pieces tear out and land
@@ -106,17 +112,17 @@ export const SPECIAL = {
 
 /**
  * The carousel special attack. Every floor (everything between two ring catwalks; the rings
- * themselves stay put) turns round the wall as one, each at its own moment, one clockwise, the
+ * themselves stay put) turns round the wall as one, one floor at a time, one clockwise, the
  * next anticlockwise, in a random order. Players on a floor are carried round with it.
  */
 export const CAROUSEL = {
-  /** Seconds into the attack the first floor starts turning, and between one floor starting and the next. */
+  /** Seconds into the attack the first floor starts turning, and the pause between one floor landing and the next starting. One turns at a time. */
   startAt: 1.5,
-  stagger: 0.9,
+  gap: 0.3,
   /** Seconds each floor takes to come out from the wall, go round and go back in, and how far round it goes (bays of 9 degrees; it takes the most that fits). */
-  turnTime: 6,
+  turnTime: 3.5,
   turnMin: 2,
-  turnMax: 4,
+  turnMax: 3,
   /** Degrees a second the arm's turret turns while it drives the floors round. */
   turretTurn: 60
 }
@@ -266,7 +272,7 @@ export const BOSS = {
    */
   health: 3500,
   healthPerExtraPlayer: 2500,
-  healthPlayersMax: 20,
+  healthPlayersMax: 40,
   /** Share of a shot's damage that gets through the arm's armour (anything but the hand). */
   armDamage: 0.25,
   /** Share that gets through on the hand. */
@@ -421,13 +427,35 @@ export const WEAPONS: Record<WeaponKind, WeaponSpec> = {
  * gone for the player carrying its gun, so any number of players can take one. Ring levels are
  * 3, 5, 7 ... (CLIMB.ringLevels).
  */
+/** `n` angles evenly round the ring, the first at `first` degrees. */
+const spaced = (first: number, n: number) => Array.from({ length: n }, (_, i) => (first + (i * 360) / n) % 360)
 export const WEAPON_PICKUPS: { kind: WeaponKind; level: number; angles: number[] }[] = [
-  { kind: 'pistol', level: 3, angles: [24, 114, 204, 294, 336] },
-  { kind: 'rifle', level: 5, angles: [60, 180, 300] },
-  { kind: 'scatter', level: 7, angles: [0, 120, 240] },
-  { kind: 'launcher', level: 11, angles: [90, 270] },
-  { kind: 'beam', level: 15, angles: [45, 225] }
+  { kind: 'pistol', level: 3, angles: spaced(24, 20) }, // every 18 degrees, none in front of a blast gate
+  { kind: 'rifle', level: 5, angles: spaced(15, 12) },
+  { kind: 'scatter', level: 7, angles: spaced(0, 12) },
+  { kind: 'launcher', level: 11, angles: spaced(22.5, 8) },
+  { kind: 'beam', level: 15, angles: spaced(0, 8) }
 ]
+
+/**
+ * Jump pads (src/jumppad.ts). Each player carries `charges` and gets one back every `recharge`
+ * seconds. 1 (or PAD on a phone) throws one up to `range` metres to where they are looking (if
+ * that is a wall or thin air, it drops from there to a floor up to `dropSearch` metres below).
+ * It lasts `lifetime` seconds. Stepping within `radius` of its middle throws the player up with
+ * `launch` (and forward, the way they face, with `push`): impulses, as Physics.applyImpulseToPlayer
+ * takes them. One pad down per player.
+ */
+export const JUMP_PAD = {
+  charges: 2,
+  recharge: 15,
+  range: 16,
+  dropSearch: 30,
+  throwSpeed: 18,
+  lifetime: 30,
+  radius: 0.9,
+  launch: 22,
+  push: 5
+}
 
 export const WEAPON_HANDLING = {
   /** Distance from the wall face to a pickup (metres). */
@@ -494,6 +522,15 @@ export const WEAPON_HANDLING = {
    * still. `scopeNeedsStill: false` lets players scope on the move again.
    */
   scopeNeedsStill: true,
+  /**
+   * Running holsters the gun: moving faster than `holsterSpeed` (metres a second) lowers it, and
+   * once the player is back under `unholsterSpeed` it comes back up by itself. Set between the
+   * engine's jog and run speeds, so only running (Shift held) does it; the console logs the speed
+   * each time it holsters, to tune by.
+   */
+  holsterWhenRunning: true,
+  holsterSpeed: 9,
+  unholsterSpeed: 6,
   scopeStillSpeed: 0.4,
   scopeSettle: 0.25,
   /** Seconds a shot's streak stays visible. */

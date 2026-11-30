@@ -685,18 +685,20 @@ export function wallStep(dt: number) {
       const c = Math.min(1, Math.max(0, x))
       return c * c * (3 - 2 * c)
     }
-    const out = m.spin
-      ? m.t < SPIN_SLIDE_END ? ease(m.t / SPIN_PULL_END) : 1 - ease((m.t - SPIN_SLIDE_END) / (1 - SPIN_SLIDE_END))
-      : m.t < SLIDE_END ? ease(m.t / PULL_END) : 1 - ease((m.t - SLIDE_END) / (1 - SLIDE_END))
-    const slide = m.spin ? ease((m.t - SPIN_PULL_END) / (SPIN_SLIDE_END - SPIN_PULL_END)) : ease((m.t - PULL_END) / (SLIDE_END - PULL_END))
+    // a floor turning slides along the wall (through empty bays only: see spinFloor); the others
+    // come out from the wall, go round and go back in
+    const out = m.spin ? 0 : m.t < SLIDE_END ? ease(m.t / PULL_END) : 1 - ease((m.t - SLIDE_END) / (1 - SLIDE_END))
+    const slide = m.spin ? ease(m.t) : ease((m.t - PULL_END) / (SLIDE_END - PULL_END))
     let a0 = bayAngle(m.fromBay)
     let a1 = bayAngle(mod.bay)
     if (a1 - a0 > Math.PI) a1 -= 2 * Math.PI // go the short way round
     if (a0 - a1 > Math.PI) a1 += 2 * Math.PI
     const tr = Transform.getMutable(mod.entity)
     mod.angle = a0 + (a1 - a0) * slide
-    mod.y = levelY(m.fromLevel) + (levelY(mod.level) - levelY(m.fromLevel)) * slide + (m.spin ? 0 : LIFT_UP * out)
-    mod.pull = (m.spin ? spinLane(mod.level) : PULL_OUT * pullLane(mod)) * out
+    // a turning floor rides a few centimetres low, so where its decks pass along a ring catwalk
+    // they sit just under the ring's own and do not flicker against them
+    mod.y = levelY(m.fromLevel) + (levelY(mod.level) - levelY(m.fromLevel)) * slide + (m.spin ? (m.t < 1 ? -SPIN_SINK : 0) : LIFT_UP * out)
+    mod.pull = m.spin ? 0 : PULL_OUT * pullLane(mod) * out
     const t = slotTransform(mod.angle, mod.y, mod.pull)
     tr.position = t.position
     tr.rotation = t.rotation
@@ -711,18 +713,14 @@ export function wallStep(dt: number) {
 // ------------------------------------------------------------------ a floor turning
 // The arm's carousel attack. A "floor" is everything between two ring catwalks: the towers
 // standing on the lower ring, the decks between, and the towers up to the next ring. (Lifts stop
-// at the next ring, so nothing belongs to two floors.) The whole floor comes out from the wall,
-// goes round and goes back in, together, so the climb through it stays whole (the rings above and
-// below are complete circles, and do not move). Players standing on it are carried with it.
-// Out from the wall it passes in front of everything that is not moving, and neighbouring floors
-// (which share a ring: one's tops, the other's feet) come out to different depths, so two floors
-// turning at once never pass through each other. While it is out, the rings fill in behind it.
-const SPIN_PULL_END = 0.22 // fraction of the turn spent coming out from the wall ...
-const SPIN_SLIDE_END = 0.78 // ... then going round, then going back in
-/** How far out from the wall a floor comes while it turns: alternate floors, alternate depths, each deeper than the wall's pieces are deep. */
-const spinLane = (level: number) => (Math.floor((level - RING_LEVEL) / 2) % 2 ? CAROUSEL_DEEP : CAROUSEL_SHALLOW)
-const CAROUSEL_SHALLOW = 7.5
-const CAROUSEL_DEEP = 15
+// at the next ring, so nothing belongs to two floors.) The whole floor goes round together, so
+// the climb through it stays whole (the rings above and below are complete circles, and do not
+// move). Players standing on it are carried with it.
+// It slides along the wall, and only into empty space: every bay it passes through has to be
+// clear, so it never goes through anything. One floor turns at a time (boss.ts), so nothing else
+// moves while it does. Where its towers' decks run along a ring catwalk, the ring keeps its own
+// decks and the floor rides a few centimetres under them.
+const SPIN_SINK = 0.04
 
 /**
  * Server: turn the floor that stands on ring `ring` by between turnMin and turnMax bays in
@@ -730,25 +728,36 @@ const CAROUSEL_DEEP = 15
  * already on the move stay out of it. Returns the bays it turned (signed), or 0 if it could not.
  */
 /** Seconds a floor takes to turn `k` bays, if `duration` is the time for `turnMax`, or fewer. */
-export const spinTime = (duration: number, k: number, turnMax: number) => duration * Math.max(1, Math.abs(k) / turnMax)
+export const spinTime = (duration: number, k: number, turnMax: number) => duration * Math.min(2, Math.max(1, Math.abs(k) / turnMax)) // up to twice as long, then faster
+
+/** Is a floor turning right now? (For the HUD.) */
+export function floorsTurning(): boolean {
+  for (const m of modules.values()) if (m.moving?.spin) return true
+  return false
+}
 
 export function spinFloor(ring: number, dir: 1 | -1, duration: number, turnMin: number, turnMax: number): number {
   const members = [...modules.values()].filter((m) => !m.fixed && !m.moving && (m.level === ring || m.level === ring + 1))
   if (!members.length) return 0
   const home = members.map((m) => m.bay)
   for (const m of members) release(m)
-  const fits = (k: number) =>
+  // is every piece's space empty, `k` bays round from where it is?
+  const emptyAt = (k: number) =>
     members.every((m, i) =>
       cellsFor(m.kind, home[i] + k, m.level, m.span).deck.every((c) => {
         const [b, l] = c.split(':').map(Number)
         return !deckCells.has(key(wrap(b), l)) && !(l === RING_LEVEL + 1 && blockedByGate(wrap(b), l))
       })
     )
-  // the turn asked for first, then the other way, then anything short of half way round:
-  // every floor should turn if it can
+  // A floor only moves into empty space: every bay it passes through on the way, not just the
+  // one it ends in, has to be clear of everything that is not part of it.
+  const fits = (k: number) => {
+    for (let j = 1; j <= Math.abs(k); j++) if (!emptyAt(Math.sign(k) * j)) return false
+    return true
+  }
+  // as far as asked, the way asked; then less far; then the other way; then a single bay
   const tries: number[] = []
-  for (const d of [dir, -dir]) for (let n = turnMax; n >= turnMin; n--) tries.push(d * n)
-  for (let n = 1; n < BAYS / 2; n++) for (const d of [dir, -dir]) if (tries.indexOf(d * n) < 0) tries.push(d * n)
+  for (const d of [dir, -dir]) for (let n = turnMax; n >= Math.min(turnMin, 1); n--) tries.push(d * n)
   for (const k of tries) {
     if (!fits(k)) continue
     members.forEach((m, i) => (m.bay = wrap(home[i] + k)))
@@ -1050,6 +1059,7 @@ function toNextRing(level: number) {
 function buildRoute(startBay: number, rand: () => number) {
   let bay = startBay
   let level = RING_LEVEL
+  let dir = 1 // which way along the wall it steps: it zigzags, one way on one floor and back on the next
   while (level < MAX_LEVEL) {
     let climbed = false
     for (let tries = 0; tries < 6 && !climbed; tries++) {
@@ -1062,15 +1072,23 @@ function buildRoute(startBay: number, rand: () => number) {
         if (!placeModule(kind, bay, level, Math.floor(rand() * 2), span)) continue
         // the next tower can't stand on this one's head deck: it goes in the bay beside it,
         // where its own foot deck meets this head deck
-        bay += 1
+        bay += dir
         level = next
+        // Where a route crosses a ring catwalk it steps along it a few bays before climbing on,
+        // and then climbs the next floor back the other way. That leaves empty space between one
+        // floor's towers and the next (room for a floor to turn without anything in its way:
+        // spinFloor), and keeps each route in its own few bays, clear of the others.
+        if (isRing(level)) {
+          bay += dir * CLIMB.ringGap
+          dir = -dir
+        }
         climbed = true
         break
       }
       if (!climbed) {
         // no room for a tower in this bay: lay a walkway here instead and try the next bay along
         if (!hasDeck(bay, level) && !placeModule('walkway', bay, level)) break
-        bay += 1
+        bay += dir
       }
     }
     if (!climbed) break

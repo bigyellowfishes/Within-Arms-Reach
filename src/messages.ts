@@ -33,6 +33,9 @@ export const MESSAGES = {
   /** Damage a player's shots did to one weak spot (its number in src/boss.ts), to overload it. */
   spotHit: Schemas.Map({ i: Schemas.Int, d: Schemas.Float }),
 
+  /** I put a jump pad down here: pass it on so the others see it and can use it (src/jumppad.ts). */
+  pad: Schemas.Map({ x: Schemas.Float, y: Schemas.Float, z: Schemas.Float }),
+
   /** I fired gun k from a to b: pass it on so the others see and hear it. */
   shot: Schemas.Map({
     k: Schemas.Int,
@@ -85,6 +88,9 @@ export const MESSAGES = {
    * many players there are }), sent when it changes. Empty outside the escape and its result.
    */
   out: Schemas.Map({ json: Schemas.String }),
+
+  /** Somebody put a jump pad down (see pad). */
+  padBy: Schemas.Map({ who: Schemas.String, x: Schemas.Float, y: Schemas.Float, z: Schemas.Float }),
 
   /** Somebody fired (see shot). */
   shotBy: Schemas.Map({

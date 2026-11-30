@@ -94,6 +94,15 @@ export function runServer(): void {
     spotHit(data.i, Math.min(data.d, SERVER.maxDamagePerSecond))
   })
 
+  room.onMessage('pad', (data, context) => {
+    const address = context?.from?.toLowerCase()
+    if (!address || ![data.x, data.y, data.z].every(ok)) return
+    const a = allowed(address)
+    if (a.shots < 1) return // the same allowance as shots: nobody floods the room
+    a.shots -= 1
+    void room.send('padBy', { who: address, x: data.x, y: data.y, z: data.z })
+  })
+
   room.onMessage('shot', (data, context) => {
     const address = context?.from?.toLowerCase()
     if (!address || !(data.k >= 0 && data.k < GUN_KINDS)) return

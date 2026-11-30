@@ -2,14 +2,15 @@ import ReactEcs, { ReactEcsRenderer, UiEntity, ScreenInsetArea, InteractableArea
 import { Color4 } from '@dcl/sdk/math'
 import { getPlayer } from '@dcl/sdk/players'
 import { isMobile } from '@dcl/sdk/platform'
-import { bossHealth, isBossDown, isHuntingMe, grabCountdown, GRAB_REACH_TIME, bossVictim, isSpinning, specialAttack, weakSpotsOnline } from './boss'
+import { bossHealth, isBossDown, isHuntingMe, grabCountdown, GRAB_REACH_TIME, bossVictim, isSpinning, isInvulnerable, specialAttack, weakSpotsOnline } from './boss'
 import { sincePortal } from './respawn'
 import { roundHud, escapedIds } from './round'
 import { serverAlive } from './clock'
 import { myId, scenePlayers } from './sync'
 import { weaponHud, toggleAim, toggleShootingMode, setTouchFire } from './weapons'
 import { rampDistance } from './extraction'
-import { isTopSealed, sinceTopSealBlocked } from './modules'
+import { isTopSealed, sinceTopSealBlocked, floorsTurning } from './modules'
+import { jumpPadHud, throwJumpPad } from './jumppad'
 import { HUD, ROUND } from './config'
 
 // ============================================================================================
@@ -65,6 +66,7 @@ const RED_SOFT = rgba('#FF9A8A')
 const PALE_RED = rgba('#FFC2B8')
 const GREEN = rgba('#3DFF7A')
 const AMBER = rgba('#FF8C1A')
+const PAD_COLOR = rgba('#33FFD9')
 const BLACKISH = rgba('#120403')
 const CLEAR = Color4.create(0, 0, 0, 0)
 
@@ -343,7 +345,7 @@ function gunPanel(compact = false) {
     return (
       <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 48, bottom: 44 }, width: 440, padding: { left: 22, right: 22, top: 16, bottom: 16 }, flexDirection: 'column', borderWidth: 1, borderColor: EDGE }} uiBackground={{ color: PANEL }}>
         {T('UNARMED', 12, MUTED, { font: 'mono' })}
-        {T('Find a weapon on the catwalks. Press E to take it.', 17, SOFT, { w: 396 })}
+        {T('Find a weapon on the catwalks. Run through one to take it.', 17, SOFT, { w: 396 })}
       </UiEntity>
     )
   }
@@ -383,6 +385,29 @@ function gunPanel(compact = false) {
         {Key('SHIFT', w.spec.scope ? 'Scope' : 'Aim')}
         {Key('F', 'Lower')}
       </UiEntity>
+    </UiEntity>
+  )
+}
+
+/** Jump pads in hand, over the gun panel: a pip for each, the next one filling up, and the key. */
+function padPanel() {
+  const p = jumpPadHud()
+  const pips = []
+  for (let i = 0; i < p.max; i++) {
+    const fill = i < p.charges ? 1 : i === p.charges ? p.refill : 0
+    pips.push(
+      <UiEntity key={`p${i}`} uiTransform={{ width: 44, height: 14, margin: { right: 8 } }} uiBackground={{ color: TRACK }}>
+        <UiEntity uiTransform={{ width: Math.round(44 * fill), height: 14 }} uiBackground={{ color: fill >= 1 ? PAD_COLOR : rgba('#33FFD9', 0.4) }} />
+      </UiEntity>
+    )
+  }
+  return (
+    <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 48, bottom: 290 }, width: 440, height: 62, padding: { left: 22, right: 22 }, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderWidth: 1, borderColor: EDGE }} uiBackground={{ color: PANEL }}>
+      <UiEntity uiTransform={{ flexDirection: 'row', alignItems: 'center' }}>
+        {T('JUMP PAD', 22, p.charges > 0 ? PAD_COLOR : MUTED, { font: 'display', w: 130 })}
+        {pips}
+      </UiEntity>
+      {p.nowhere ? T('NO FLOOR THERE', 13, AMBER, { font: 'mono', align: 'middle-right', w: 150 }) : Key('1', 'Throw')}
     </UiEntity>
   )
 }
@@ -473,8 +498,12 @@ function alerts(mobile: boolean) {
   if (round.phase !== 'fight' && round.phase !== 'escape') return null
   if (isHuntingMe()) return null // MOVE says enough
   const lines =
-    isSpinning()
-      ? { over: 'THE ARM IS OVERLOADING · IT CANNOT BE HURT', big: specialAttack() === 'carousel' ? 'THE FLOORS ARE TURNING' : 'THE WALL IS SHIFTING', color: HAZARD }
+    isSpinning() || floorsTurning()
+      ? {
+          over: isInvulnerable() ? 'THE ARM IS OVERLOADING · IT CANNOT BE HURT' : isSpinning() ? 'THE ARM IS OVERLOADING' : 'HOLD ON',
+          big: specialAttack() === 'shuffle' ? 'THE WALL IS SHIFTING' : 'THE FLOORS ARE TURNING',
+          color: HAZARD
+        }
       : sincePortal() < 4
         ? { over: 'THE PORTAL TOOK YOUR GUN', big: 'BACK TO THE LAB', color: rgba('#9D80FF') }
         : isTopSealed() && sinceTopSealBlocked() < 2.5
@@ -517,6 +546,7 @@ function labScreen(mobile: boolean) {
                 {Key('F', 'Shooting mode', 18)}
         {Key('SHIFT', 'Aim', 18)}
         {Key('CLICK', 'Fire', 18)}
+        {Key('1', 'Jump pad', 18)}
       </UiEntity>
     )
   ])
@@ -620,6 +650,7 @@ function desktop() {
           {objectivePanel()}
         </UiEntity>
         {tipPanel()}
+        {padPanel()}
         {gunPanel()}
       </InteractableArea>
     ),
@@ -717,6 +748,12 @@ function mobileHud() {
         )}
         </UiEntity>
         {/* our buttons: above Decentraland's own, on the right */}
+        {/* PAD: throws a jump pad (always there, armed or not), left of the gun buttons */}
+        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 690, bottom: 540 }, flexDirection: 'row', alignItems: 'center' }}>
+          {jumpPadHud().nowhere ? T('NO FLOOR THERE', 24, AMBER, { font: 'mono', w: 260, align: 'middle-right' }) : null}
+          <UiEntity uiTransform={{ margin: { right: 14 } }}>{T(`${jumpPadHud().charges}`, 34, PAD_COLOR, { font: 'mono', w: 30, align: 'middle-right' })}</UiEntity>
+          {touchButton('PAD', 130, PAD_COLOR, false, () => throwJumpPad())}
+        </UiEntity>
         {/* LOWER sits apart from AIM and FIRE (a gap, and white), so it is not hit by mistake */}
         {w.spec ? (
           <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 60, bottom: 540 }, flexDirection: 'row', alignItems: 'flex-end' }}>

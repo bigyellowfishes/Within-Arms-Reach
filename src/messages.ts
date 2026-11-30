@@ -108,7 +108,10 @@ export const MESSAGES = {
     bx: Schemas.Float,
     by: Schemas.Float,
     bz: Schemas.Float
-  })
+  }),
+
+  /** The leaderboard: JSON, the top of most extractions and of the highest scores (src/leaderboard.ts). */
+  board: Schemas.Map({ json: Schemas.String })
 }
 
 export const room = registerMessages(MESSAGES)

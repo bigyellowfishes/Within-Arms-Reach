@@ -412,7 +412,7 @@ function ladderSystem(dt: number) {
     return
   }
   const c = climb
-  if (c.mod.moving) return cancelClimb() // the boss has taken this ladder
+  if (c.mod.moving || isRemoved(c.mod)) return cancelClimb() // the boss has taken this ladder (or the wall was rebuilt)
   c.t += dt
   if (c.stage === 'approach') {
     if (c.t > SLIDE_TIME + 0.4) beginRide(c) // in case the slide never reported back
@@ -519,6 +519,8 @@ type WallWire = {
   seq: number
   cells: number[] // id, bay, level for every module
   recent: number[] // the latest moves, oldest first: seq, id, bay (or DROP), level, milliseconds
+  /** How many times the wall has been rebuilt since the server started (a new round's wall: see rebuildWall). */
+  b?: number
 }
 // How many moves the list holds: enough for the arm's special attack, which moves most of the
 // wall within a couple of seconds. (With too short a list, scenes miss moves and snap the whole
@@ -530,10 +532,12 @@ let wire: WallWire = { e: 0, seq: 0, cells: [], recent: [] }
 let wallSeq = 0
 let wallEpoch = 0
 let wallDirty = true
+let wallBuild = 0 // how many times the wall has been rebuilt (the server's count; scenes follow it)
+let dropQueue: { at: number; id: number }[] = [] // server: pieces still to go into the portal (dropEverything)
 
 /** Server: the wall as it goes out in the wall message. */
 export function wallWire(): string {
-  if (wire.e !== EPOCH) wire = { e: EPOCH, seq: wallSeq, cells: encodeCells(), recent: [] } // nothing has moved yet
+  if (wire.e !== EPOCH) wire = { e: EPOCH, b: wallBuild, seq: wallSeq, cells: encodeCells(), recent: [] } // nothing has moved yet
   return JSON.stringify(wire)
 }
 
@@ -585,7 +589,7 @@ function publish(mod: Module, bay: number, level: number, duration: number, cell
   wallSeq += 1
   wallEpoch = EPOCH
   const recent = wire.e === EPOCH ? wire.recent : []
-  wire = { e: EPOCH, seq: wallSeq, cells, recent: [...recent, wallSeq, mod.id, bay, level, Math.round(duration * 1000)].slice(-RECENT_MOVES * MOVE_FIELDS) }
+  wire = { e: EPOCH, b: wallBuild, seq: wallSeq, cells, recent: [...recent, wallSeq, mod.id, bay, level, Math.round(duration * 1000)].slice(-RECENT_MOVES * MOVE_FIELDS) }
   wallDirty = true
 }
 
@@ -597,9 +601,73 @@ function publishDrop(mod: Module, duration: number) {
   publish(mod, DROP, 0, duration, encodeCells(mod.id)) // the layout once it's gone
 }
 
+// ------------------------------------------------------------------ a new round's wall
+// Every round starts with the whole wall back as it was built (the arm throws pieces away during a
+// round, and a lost round drops the lot). The layout comes from a fixed seed, so the server and
+// every scene build exactly the same pieces with the same ids; the wall message carries a build
+// count (b), and a scene that sees a new one rebuilds too, then takes the layout as sent.
+
+function resetLayout() {
+  for (const m of [...modules.values()]) {
+    m.moving = undefined
+    removeModule(m)
+  }
+  nextId = 1
+  if (BUILD_STARTING_LAYOUT) buildInitialLayout()
+}
+
+/** Server: put the whole wall back for a new round. */
+export function rebuildWall() {
+  dropQueue = []
+  wallBuild += 1
+  resetLayout()
+  wallSeq += 1
+  wallEpoch = EPOCH
+  wire = { e: EPOCH, b: wallBuild, seq: wallSeq, cells: encodeCells(), recent: [] }
+  wallDirty = true
+}
+
+/**
+ * Server: the round is lost. Every piece of the wall goes into the portal, one after another in
+ * no particular order, over `over` seconds (each drop then takes `each`).
+ */
+export function dropEverything(over = 5, each = 4.5) {
+  const now = Date.now() / 1000
+  const all = [...modules.values()].filter((m) => !m.fixed)
+  for (let i = all.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[all[i], all[j]] = [all[j], all[i]]
+  }
+  dropQueue = all.map((m, i) => ({ at: now + (over * i) / Math.max(1, all.length), id: m.id }))
+  dropEach = each
+}
+let dropEach = 4.5
+
+function dropQueued() {
+  if (!dropQueue.length) return
+  const now = Date.now() / 1000
+  let sent = 0
+  while (dropQueue.length && dropQueue[0].at <= now && sent < 3) {
+    const q = dropQueue.shift()!
+    const m = modules.get(q.id)
+    if (!m) continue
+    if (m.moving) landNow(m)
+    if (dropModule(m, dropEach)) sent++
+  }
+}
+
 /** Scenes: catch up with the wall as the server last sent it. */
 function followWall() {
   const s = wire
+  if (s.e !== 0 && (s.b ?? 0) !== wallBuild) {
+    // the server has rebuilt the wall for a new round: do the same, then take its layout
+    wallBuild = s.b ?? 0
+    resetLayout()
+    applyCells(s.cells)
+    wallSeq = s.seq
+    wallEpoch = s.e
+    return
+  }
   if (s.e === 0 || (s.seq === wallSeq && s.e === wallEpoch)) return
   // every move since the last one this scene saw, in order, if the list still holds them all
   const steps: { mod: Module; bay: number; level: number; duration: number }[] = []
@@ -674,6 +742,7 @@ export function isRemoved(mod: Module) {
 /** The wall, one step on: pieces on the move travel. Scenes run this every frame; the server steps it itself (server.ts). */
 export function wallStep(dt: number) {
   if (!isHeadless()) followWall()
+  else dropQueued()
   for (const mod of modules.values()) {
     const m = mod.moving
     if (!m) continue
@@ -730,6 +799,13 @@ const SPIN_SINK = 0.04
  */
 /** Seconds a floor takes to turn `k` bays, if `duration` is the time for `turnMax`, or fewer. */
 export const spinTime = (duration: number, k: number, turnMax: number) => duration * Math.min(2, Math.max(1, Math.abs(k) / turnMax)) // up to twice as long, then faster
+
+/** How many pieces of the wall are on the move right now (in this scene). */
+export function movingPieces(): number {
+  let n = 0
+  for (const m of modules.values()) if (m.moving) n++
+  return n
+}
 
 /** Is a floor turning right now? (For the HUD.) */
 export function floorsTurning(): boolean {

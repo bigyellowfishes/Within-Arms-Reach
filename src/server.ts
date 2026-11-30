@@ -5,6 +5,7 @@ import { buildModules, wallStep, wallWire, takeWallDirty, allModules } from './m
 import { spawnBoss, bossStep, bossWire, takeBossDirty, bossHealth, takeHealthDirty, damageBoss, bossPhase, spotHit, spotsWire, takeSpotsDirty, evolveWire, takeEvolveDirty } from './boss'
 import { roundStep, roundWire, takeRoundDirty, roundHud, outWire, takeOutDirty } from './round'
 import { SERVER, WEAPONS } from './config'
+import { loadBoard, noteName, noteDamage, boardWire, takeBoardDirty } from './leaderboard'
 
 // ============================================================================================
 // The game's server. Runs only on the Decentraland Multiplayer Server (see main() in index.ts),
@@ -56,10 +57,12 @@ export function runServer(): void {
   buildModules()
   spawnBoss()
   console.log('[SERVER] wall built: ' + allModules().length + ' pieces')
+  void loadBoard()
 
-  room.onMessage('hello', (_data, context) => {
+  room.onMessage('hello', (data, context) => {
     if (!context?.from) return
     reportPlayer(context.from)
+    noteName(context.from.toLowerCase(), data.name)
     // everything a newcomer needs to draw the fight as it is right now
     const to = [context.from] // exactly as the room names them
     sendRound(to)
@@ -70,6 +73,7 @@ export function runServer(): void {
     void room.send('wall', { json: wallWire() }, { to })
     void room.send('guns', { json: JSON.stringify(guns) }, { to })
     void room.send('out', { json: outWire() }, { to })
+    void room.send('board', { json: boardWire() }, { to })
   })
 
   room.onMessage('pos', (data, context) => {
@@ -86,6 +90,7 @@ export function runServer(): void {
     const d = Math.min(data.d, a.damage)
     a.damage -= d
     if (d > 0) damageBoss(d, address) // who did it matters: hurting the arm draws it to them
+    if (d > 0 && roundHud().phase === 'fight') noteDamage(address, d) // and it scores
   })
 
   // damage to one weak spot: it only counts towards overloading it (the damage itself came in 'dmg')
@@ -187,6 +192,7 @@ export function runServer(): void {
       if (takeEvolveDirty() || repeat) void room.send('evolve', evolveWire())
       if (takeWallDirty() || repeat) void room.send('wall', { json: wallWire() })
       if (takeOutDirty() || repeat) void room.send('out', { json: outWire() })
+      if (takeBoardDirty()) void room.send('board', { json: boardWire() })
       if (gunsDirty || repeat) {
         gunsDirty = false
         void room.send('guns', { json: JSON.stringify(guns) })

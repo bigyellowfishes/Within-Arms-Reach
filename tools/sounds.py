@@ -1,4 +1,4 @@
-"""The game's synthesised sounds: the guns and the hits (no samples, so nothing to license). The
+"""The game's synthesised sounds: the guns, the hits and the gun pickup (no samples, so nothing to license). The
 rest are recordings, licensed from Envato (assets/sounds/SOURCES.md), and RECORDED below keeps
 this script from writing over them.
 
@@ -424,7 +424,7 @@ SOUNDS = {
 # not written here any more. Each is still made, and thrown away, so that the random numbers the
 # others draw stay as they were and every sound still written comes out exactly as before.
 RECORDED = {
-    "beam_loop", "beam_zap", "explosion", "overheat", "pickup", "raise", "lower", "scope",
+    "beam_loop", "beam_zap", "explosion", "overheat", "raise", "lower", "scope",
     "alarm_loop", "servo", "clamp", "power_down", "power_up", "beep", "door", "win", "portal",
     "lab_loop", "engine_loop",
 }

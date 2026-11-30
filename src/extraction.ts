@@ -1,4 +1,4 @@
-import { engine, Entity, Transform, GltfContainer, ColliderLayer, LightSource, TextShape, Font, TextAlignMode, Billboard, BillboardMode, MeshRenderer, MeshCollider, Material } from '@dcl/sdk/ecs'
+import { engine, Entity, Transform, GltfContainer, ColliderLayer, LightSource, TextShape, Font, TextAlignMode, MeshRenderer, MeshCollider, Material } from '@dcl/sdk/ecs'
 import { Vector3, Color3, Color4, Quaternion } from '@dcl/sdk/math'
 import { CENTER } from './floor'
 import { levelY, RING_LEVEL } from './modules'
@@ -59,7 +59,7 @@ let ship: Entity | undefined
 let open = 0 // 0 shut .. 1 fully open
 let target = 0
 let flying = -1 // seconds since lift-off began; -1 on the pad
-let marker: Entity | undefined // BOARD, floating over the ramp while the way out is open
+let marker: Entity | undefined // (was BOARD floating over the ramp; taken out, so never set)
 // The shutter over the cabin's side door: shut from the start of a round, it rolls up when the
 // way out opens (the arm destroyed), and rolls down again as the dropship lifts off, sealing in
 // whoever made it aboard. A child of the dropship, so it goes up with it.
@@ -220,20 +220,6 @@ export function buildExtraction() {
     textColor: Color4.create(0.4, 1, 0.55, 1),
     outlineColor: Color3.create(0, 0, 0),
     outlineWidth: 0.15,
-    textAlign: TextAlignMode.TAM_MIDDLE_CENTER
-  })
-
-  // BOARD, over the dropship's ramp, turning to face whoever looks at it
-  marker = engine.addEntity()
-  Transform.create(marker, { position: at(70.4, 0, FLOOR + 6.4), scale: Vector3.Zero() })
-  Billboard.create(marker, { billboardMode: BillboardMode.BM_Y })
-  TextShape.create(marker, {
-    text: 'BOARD\nv',
-    fontSize: 5,
-    font: Font.F_SANS_SERIF,
-    textColor: Color4.create(0.24, 1, 0.48, 1),
-    outlineColor: Color3.create(0, 0, 0),
-    outlineWidth: 0.12,
     textAlign: TextAlignMode.TAM_MIDDLE_CENTER
   })
 

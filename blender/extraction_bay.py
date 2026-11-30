@@ -534,8 +534,15 @@ def dropship():
         b.face([A(p[0], p[1], p[2] + 0.01) for p in e], "hazard_stripes", size=(dirv.length, 0.35), out=UP)
         sw = [rp(rx0, s * rh), rp(rx1, s * rh), rp(rx1, s * rh, 0.22), rp(rx0, s * rh, 0.22)]
         b.face([A(*p) for p in sw], "armour_dark", size=(dirv.length, 0.22), out=D(dz=s))
-        b.prism(A(xf - 0.2, s * (rh + 0.15), F + 2.9), A(*rp(70.4, s * (rh + 0.15), -0.05)), ngon(0.06, 8), "chrome", smooth=True)
-        b.prism(A(xf - 0.2, s * (rh + 0.15), F + 2.9), A(xf - 0.75, s * (rh + 0.15), F + 2.45), ngon(0.11, 10), "steel_dark", smooth=True)
+        # the rams hang from the hull outside the door frame (never across the doorway) and meet
+        # the ramp on brackets out past its edges
+        top = A(xf - 0.12, s * (DOOR_Z + 0.55), F + 3.1)
+        foot = A(*rp(70.4, s * (rh + 0.35), -0.05))
+        b.prism(top, foot, ngon(0.06, 8), "chrome", smooth=True)
+        b.prism(top, top.lerp(foot, 0.4), ngon(0.12, 10), "steel_dark", smooth=True)
+        box(b, (xf - 0.14, s * (DOOR_Z + 0.55) - 0.16, F + 2.95), (xf + 0.01, s * (DOOR_Z + 0.55) + 0.16, F + 3.3), "steel_dark", tile=0.6)
+        rf = rp(70.4, s * rh, -0.05)
+        b.prism(A(rf[0], rf[1], rf[2]), A(rf[0], s * (rh + 0.42), rf[2]), rect(0.14, 0.14), "steel_dark")
     under = [rp(rx0, -rh, 0.22), rp(rx1, -rh, 0.22), rp(rx1, rh, 0.22), rp(rx0, rh, 0.22)]
     b.face([A(*p) for p in under], "armour_dark", size=(dirv.length, 2 * rh), out=-UP)
     # ribs across the ramp so it reads as heavy plate

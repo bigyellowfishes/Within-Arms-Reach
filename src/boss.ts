@@ -1,4 +1,4 @@
-import { engine, Entity, Transform, GltfContainer, Animator, ColliderLayer, MeshCollider, MeshRenderer, Material, MaterialTransparencyMode, LightSource, MainCamera, VirtualCamera, AvatarModifierArea, AvatarModifierType } from '@dcl/sdk/ecs'
+import { engine, Entity, Transform, GltfContainer, Animator, ColliderLayer, MeshCollider, MeshRenderer, Material, MaterialTransparencyMode, LightSource, MainCamera, VirtualCamera, AvatarModifierArea, AvatarModifierType, Physics } from '@dcl/sdk/ecs'
 import { Vector3, Quaternion, Color3, Color4 } from '@dcl/sdk/math'
 import { FLOOR_TOP, CENTER } from './floor'
 import { buildSearchlight, LAMP_OFFSET, updateSearchlight, spottedPlayers, setPursuing, setSearchlightOn } from './searchlight'
@@ -6,7 +6,7 @@ import { wreckArm, restoreArm, Piece } from './wreck'
 import { canPlace, moveModule, dropModule, allModules, moduleWorldPose, routeCount, getModule, Module, MODEL_FLIP, R_DECK, R_WALL, cancelClimb, strandsNeighbour, spinFloor, spinTime, RING_LEVELS, MAX_LEVEL } from './modules'
 import { isHeadless, isLeader, myId, playerPosition, scenePlayers } from './sync'
 import { movePlayerTo } from '~system/RestrictedActions'
-import { AGGRO, BOSS, CAROUSEL, CLIMB, COLLISION, EVOLVE, GRAB, PLATFORM_MOVES, ROUND, SEARCH, SPECIAL } from './config'
+import { AGGRO, BOSS, CAROUSEL, CLIMB, COLLISION, EVOLVE, GRAB, PLATFORM_MOVES, ROUND, SEARCH, SECOND_HAND, SPECIAL } from './config'
 import { sharedNow } from './clock'
 import { playSound } from './sound'
 
@@ -123,13 +123,17 @@ type EyeSpot = {
   at: [number, number, number]
   size: [number, number, number]
   shutter?: { at: [number, number, number]; size: [number, number, number] }
+  // also a hit box on the other side of the part (Z the other way), sharing this spot's number:
+  // the engine's import turns models round, and these eyes' boxes have been found on the wrong
+  // side (as the turret's was), so the glow counts whichever side it shows on
+  mirror?: boolean
 }
 const EYE_SPOTS: EyeSpot[] = [
   { joint: 'turret', at: [0, 2.4, 9.0], size: [3.0, 3.0, 1.2] }, // the turret's big eye (on the same side as the arm leans: the -Z side was its back)
-  { joint: 'elbow', at: [0, 18.8, -2.8], size: [1.7, 1.7, 0.9] }, // the eye at the elbow
-  { joint: 'wrist', at: [0, 2.3, 2.0], size: [3.6, 2.6, 1.0] }, // the sensor cluster on the palm: one big eye, two small
-  { joint: 'wrist', at: [4.35, 4.28, 0.55], size: [0.9, 6.2, 0.9] }, // the heat vents down each side of the palm
-  { joint: 'wrist', at: [-4.35, 4.28, 0.55], size: [0.9, 6.2, 0.9] },
+  { joint: 'elbow', at: [0, 18.8, -2.8], size: [1.7, 1.7, 0.9], mirror: true }, // the eye at the elbow (under the arm as it reaches)
+  { joint: 'wrist', at: [0, 2.3, 2.0], size: [3.6, 2.6, 1.0], mirror: true }, // the sensor cluster on the palm: one big eye, two small
+  { joint: 'wrist', at: [4.35, 4.28, 0.55], size: [0.9, 6.2, 0.9], mirror: true }, // the heat vents down each side of the palm
+  { joint: 'wrist', at: [-4.35, 4.28, 0.55], size: [0.9, 6.2, 0.9], mirror: true },
   // the searchlight under the hand: the lamp housing and its lens (LAMP_OFFSET in searchlight.ts),
   // which glows red whenever the arm is after someone
   { joint: 'lamp', at: [LAMP_OFFSET.x, LAMP_OFFSET.y + 0.2, LAMP_OFFSET.z], size: [2.6, 2.8, 2.6], shutter: { at: [LAMP_OFFSET.x, LAMP_OFFSET.y + 1.0, LAMP_OFFSET.z], size: [2.4, 0.14, 2.4] } }
@@ -147,6 +151,13 @@ function buildEyeSpots(joints: { turret: Entity; elbow: Entity; wrist: Entity })
     })
     MeshCollider.setBox(e, ColliderLayer.CL_POINTER) // shots only: nobody bumps into it
     zones.set(e, 'weak')
+    if (spot.mirror) {
+      const back = engine.addEntity()
+      Transform.create(back, { parent, position: Vector3.create(spot.at[0], spot.at[1], -spot.at[2] * z), scale: Vector3.create(...spot.size) })
+      MeshCollider.setBox(back, ColliderLayer.CL_POINTER)
+      zones.set(back, 'weak')
+      spotIndex.set(back, spotViews.length) // the same spot: it shuts and comes back with it
+    }
     // its shutter: an armour plate that slams over the glow while it is offline
     const shutter = engine.addEntity()
     const plate = spot.shutter ?? { at: spot.at, size: [spot.size[0] * 1.04, spot.size[1] * 1.04, spot.size[2] * 1.04] as [number, number, number] }
@@ -364,7 +375,9 @@ function fadeClips(dt: number) {
   }
 }
 
+let shownT = 0 // the turret's yaw as last drawn (the second hand aims from it)
 function applyPose(p: ArmPose) {
+  shownT = p.T
   Transform.getMutable(rig.turret).rotation = Quaternion.fromEulerDegrees(0, p.T, 0)
   Transform.getMutable(rig.shoulder).rotation = Quaternion.fromEulerDegrees(p.S, 0, 0)
   Transform.getMutable(rig.elbow).rotation = Quaternion.fromEulerDegrees(p.E, 0, 0)
@@ -434,18 +447,23 @@ function restPose(_t: number): ArmPose {
  * handDeg: hand direction from straight up (90 = level, pointing outward).
  */
 export function reachPose(angle: number, dist: number, y: number, handDeg = 95): ArmPose {
+  return { T: yawToward(angle), ...planePose(dist, y - SHOULDER_WORLD_Y, handDeg) }
+}
+
+/** The joints that put the fingertips this far out and this far above the shoulder, in the arm's own plane (its own metres). */
+function planePose(dist: number, up: number, handDeg = 95): { S: number; E: number; W: number; ext: number } {
   const hd = (handDeg * Math.PI) / 180
   const wx = dist - HAND_REACH * Math.sin(hd) // wrist, in the arm's vertical plane
-  const wy = y - SHOULDER_WORLD_Y - HAND_REACH * Math.cos(hd)
+  const wy = up - HAND_REACH * Math.cos(hd)
   let d = Math.hypot(wx, wy)
   const lf = Math.min(Math.max(d - UPPER * 0.35, FORE), FORE + 3 * TELE_MAX)
   d = Math.min(Math.max(d, 1), UPPER + lf - 0.01)
-  const inner = Math.acos((UPPER * UPPER + lf * lf - d * d) / (2 * UPPER * lf))
+  const inner = Math.acos(Math.max(-1, Math.min(1, (UPPER * UPPER + lf * lf - d * d) / (2 * UPPER * lf))))
   const alpha = Math.acos(Math.min(1, (UPPER * UPPER + d * d - lf * lf) / (2 * UPPER * d)))
   const phi1 = Math.atan2(wx, wy) - alpha // upper arm, from vertical (elbow raised)
   const phi2 = phi1 + Math.PI - inner // forearm
   const deg = 180 / Math.PI
-  return { T: yawToward(angle), S: phi1 * deg, E: (phi2 - phi1) * deg, W: handDeg - phi2 * deg, ext: lf - FORE }
+  return { S: phi1 * deg, E: (phi2 - phi1) * deg, W: handDeg - phi2 * deg, ext: lf - FORE }
 }
 
 function lerpPose(a: ArmPose, b: ArmPose, t: number): ArmPose {
@@ -551,6 +569,11 @@ let attacksDone = Math.floor(Math.random() * 2) // which of SPECIAL.attacks come
 // One floor turns at a time. It runs on after the arm's own part of the attack is over.
 let carousel: { ring: number; dir: 1 | -1 }[] = []
 let carouselNextAt = 0
+
+/** The arm's pose this frame (its joints' angles and the telescope's reach): the soundscape hears it move. */
+export function armPose(): ArmPose {
+  return current
+}
 
 /** Is the arm in the middle of its special attack? */
 export function isSpinning(): boolean {
@@ -701,10 +724,11 @@ function stepArmour(dt: number) {
 let secondShown: Spring | undefined
 type Second = { root: Entity; shoulder: Entity; elbow: Entity; tele: Entity[]; wrist: Entity; hand: Entity; light: Entity }
 let second: Second | undefined
-let shells: { entity: Entity; size: Vector3 }[] = []
+let bands: { entity: Entity; radius: number; length: number; phase: number }[] = [] // the repair's light
 let shownStage = -1 // the stage this scene shows (-1: not yet told)
 let evolvedAt = -99 // when the last stage came (scene clock), for the animation and the HUD
 let growT = 99 // seconds into the second arm growing (99: grown, or never)
+const REPAIR_SHOW = 3.5 // seconds the repair's light shows for
 
 function buildEvolution(turret: Entity, shoulder: Entity, elbow: Entity) {
   // the second arm: the same parts, mounted on the turret facing the other way
@@ -731,27 +755,29 @@ function buildEvolution(turret: Entity, shoulder: Entity, elbow: Entity) {
   Transform.create(light, { parent: turret, position: Vector3.create(0, SHOULDER_Y, -4) })
   LightSource.create(light, { type: LightSource.Type.Point({}), color: Color3.create(1, 0.45, 0.15), intensity: 0, range: 60 })
   second = { root, shoulder: sh, elbow: el, tele: [t1, t2, t3], wrist: wr, hand, light }
-  // the armour: a glowing sheath over each length of both arms
-  const sheath = (parent: Entity, radius: number, length: number) => {
-    const e = engine.addEntity()
-    const size = Vector3.create(radius, length, radius)
-    Transform.create(e, { parent, position: Vector3.create(0, length / 2, 0), scale: Vector3.Zero() })
-    MeshRenderer.setCylinder(e, 1, 1)
-    Material.setPbrMaterial(e, {
-      albedoColor: Color4.create(1, 0.62, 0.12, 0.22),
-      emissiveColor: Color3.create(1, 0.55, 0.1),
-      emissiveIntensity: 1.4,
-      metallic: 0.8,
-      roughness: 0.3,
-      castShadows: false,
-      transparencyMode: MaterialTransparencyMode.MTM_ALPHA_BLEND
-    })
-    shells.push({ entity: e, size })
+  // the repair: bands of amber light that sweep up each length of both arms, over and over,
+  // while it heals itself (thin rings just proud of the armour; nothing flashes)
+  const bandsOn = (parent: Entity, radius: number, length: number) => {
+    for (let k = 0; k < 3; k++) {
+      const e = engine.addEntity()
+      Transform.create(e, { parent, position: Vector3.Zero(), scale: Vector3.Zero() })
+      MeshRenderer.setCylinder(e, 1, 1)
+      Material.setPbrMaterial(e, {
+        albedoColor: Color4.create(1, 0.7, 0.2, 0.55),
+        emissiveColor: Color3.create(1, 0.6, 0.15),
+        emissiveIntensity: 4,
+        metallic: 0,
+        roughness: 1,
+        castShadows: false,
+        transparencyMode: MaterialTransparencyMode.MTM_ALPHA_BLEND
+      })
+      bands.push({ entity: e, radius, length, phase: k / 3 })
+    }
   }
-  sheath(shoulder, 6.5, UPPER + 2)
-  sheath(elbow, 5.5, FORE + 2)
-  sheath(sh, 6.5, UPPER + 2)
-  sheath(el, 5.5, FORE + 2)
+  bandsOn(shoulder, 6.6, UPPER)
+  bandsOn(elbow, 5.6, FORE)
+  bandsOn(sh, 6.6, UPPER)
+  bandsOn(el, 5.6, FORE)
 }
 
 /** Scene: the server's 'evolve' message has arrived. */
@@ -798,7 +824,10 @@ function stepEvolution(dt: number) {
         : // out over the arena toward the far wall, swaying, its fingertips a few metres short of the decks
           { T: 0, S: 25 + Math.sin(now * 0.5) * 4, E: 45 + Math.sin(now * 0.37 + 1) * 6, W: -10 + Math.sin(now * 0.6) * 6, ext: 2 + Math.sin(now * 0.3) * 2 }
     const folded: ArmPose = { T: 0, S: -10, E: 160, W: 90, ext: 0 }
-    const wanted = lerpPose(folded, idle, ease((g - EVOLVE.growTime * 0.25) / (EVOLVE.growTime * 0.75)))
+    const attack = growT >= 99 && phase !== 'spin' ? secondHandPose(s, dt) : undefined
+    if (!attack) secondYaw += (0 - secondYaw) * Math.min(1, dt * 3) // back to straight out
+    Transform.getMutable(s.root).rotation = Quaternion.fromEulerDegrees(0, 180 + secondYaw, 0)
+    const wanted = attack ?? lerpPose(folded, idle, ease((g - EVOLVE.growTime * 0.25) / (EVOLVE.growTime * 0.75)))
     if (!secondShown) secondShown = { at: { ...wanted }, vel: still() }
     const p = springTo(secondShown, wanted, dt) // never jumps either (into a special attack and out)
     Transform.getMutable(s.shoulder).rotation = Quaternion.fromEulerDegrees(p.S, 0, 0)
@@ -818,15 +847,179 @@ function stepEvolution(dt: number) {
   // the flash as it tears out
   const flash = growT < 99 ? Math.max(0, 1 - growT / 1.6) : 0
   LightSource.getMutable(s.light).intensity = flash * 900000
-  // the armour: grows on with a flicker, and shows how much of it there is
-  // as it repairs itself, a field of light flickers over both arms and fades
+  // as it repairs itself: bands of light sweep up both arms for a few seconds, then fade
   const since = clock - evolvedAt
-  const repairing = evolve.stage >= 2 && since < 3
-  const grow = repairing ? ease(since / 0.4) * (1 - ease((since - 2) / 1)) : 0
-  const flicker = repairing ? (Math.sin(since * 40) > 0 ? 1 : 0.6) : 1
-  for (const sh of shells) {
-    Transform.getMutable(sh.entity).scale = Vector3.scale(sh.size, grow * flicker)
+  const repairing = evolve.stage >= 2 && since < REPAIR_SHOW
+  const strength = repairing ? ease(since / 0.4) * (1 - ease((since - (REPAIR_SHOW - 0.8)) / 0.8)) : 0
+  for (const b of bands) {
+    if (strength <= 0) {
+      Transform.getMutable(b.entity).scale = Vector3.Zero()
+      continue
+    }
+    const f = (since * 0.8 + b.phase) % 1 // how far up its length (one sweep every 1.25 s)
+    const thick = 0.7 * Math.sin(f * Math.PI) * strength // thin at either end of the sweep
+    const t = Transform.getMutable(b.entity)
+    t.position = Vector3.create(0, f * b.length, 0)
+    t.scale = Vector3.create(b.radius, Math.max(0.001, thick), b.radius)
   }
+}
+
+// ---- in the scenes: the second hand's attacks
+// Once it has grown, the second arm goes for players on its own, on the side of the arena behind
+// the first arm (it is mounted on the same turret facing the other way, and turns up to
+// SECOND_HAND.maxYaw either side). Every SECOND_HAND.every seconds it picks someone on the wall in
+// its reach (never the first hand's victim) and swipes at them, knocking them off wherever they
+// stand, or grabs them, holds them up and throws them in towards the portal.
+// There is no server in this: every scene works out the same attack from the shared clock and the
+// players it sees (sorted, the pick made from the attack's number), and only the victim's own
+// scene moves them. A player who gets clear of where they stood when it struck is not hit.
+type SecondAttack = { slot: number; victim: string; kind: 'swipe' | 'grab'; at: Vector3; struck: boolean; caught: boolean; thrown: boolean; step: number; heard: number }
+let secondAttack: SecondAttack | undefined
+let secondYaw = 0 // degrees the second arm is turned from straight out behind the first (as drawn)
+const SECOND_TOTAL = SECOND_HAND.windUp + SECOND_HAND.strike + SECOND_HAND.hold + SECOND_HAND.back
+
+/** A number from 0 to 1 that every scene gets the same for the same n. */
+function shared01(n: number) {
+  const x = Math.sin(n * 12.9898 + 78.233) * 43758.5453
+  return x - Math.floor(x)
+}
+
+/** Where the second arm's shoulder is in the world (it rides the turret). */
+function secondShoulder(): Vector3 {
+  const t = (shownT * Math.PI) / 180
+  const back = EVOLVE.secondArmBack
+  return Vector3.create(CENTER - back * Math.sin(t), FLOOR_TOP + TURRET_Y + SHOULDER_Y - EVOLVE.secondArmDrop, CENTER - back * Math.cos(t))
+}
+
+/** The turn (degrees from straight out behind the first arm) that faces the second arm at a point. */
+function secondYawFor(p: Vector3, from: Vector3) {
+  const a = Math.atan2(p.z - from.z, p.x - from.x)
+  return ((((90 - (a * 180) / Math.PI - shownT - 180) % 360) + 540) % 360) - 180
+}
+
+/** The second arm's joints for its fingertips at a point, turned `yawOff` degrees past facing it. */
+function secondAim(p: Vector3, yawOff: number, handDeg = 95) {
+  const from = secondShoulder()
+  const k = EVOLVE.secondArmSize
+  const pose = planePose(Math.hypot(p.x - from.x, p.z - from.z) / k, (p.y - from.y) / k, handDeg)
+  return { pose: { T: 0, ...pose }, yaw: secondYawFor(p, from) + yawOff }
+}
+
+/** Who the second hand goes for in attack `slot`, and how; undefined if nobody is in its reach. */
+function pickSecond(slot: number): SecondAttack | undefined {
+  const from = secondShoulder()
+  const reach = EVOLVE.secondArmSize * (UPPER + FORE + 3 * TELE_MAX + HAND_REACH) * 0.9
+  const busy = bossVictim()
+  const list = scenePlayers()
+    .filter((p) => p.id !== busy && p.pos.y > FLOOR_TOP + 2 && Math.hypot(p.pos.x - from.x, p.pos.z - from.z) < reach && Math.abs(secondYawFor(Vector3.create(p.pos.x, p.pos.y, p.pos.z), from)) <= SECOND_HAND.maxYaw)
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  if (!list.length) return undefined
+  const who = list[Math.min(list.length - 1, Math.floor(shared01(slot) * list.length))]
+  const kind = shared01(slot + 0.5) < SECOND_HAND.grabChance ? 'grab' : 'swipe'
+  return { slot, victim: who.id, kind, at: Vector3.create(who.pos.x, who.pos.y, who.pos.z), struck: false, caught: false, thrown: false, step: 0, heard: -1 }
+}
+
+/** The second hand's attack on this player, if one is coming (for the HUD): what, and seconds until it strikes. */
+export function secondHandOnMe(): { kind: 'swipe' | 'grab'; left: number } | undefined {
+  const a = secondAttack
+  if (!a || a.victim !== myId() || a.struck) return undefined
+  const t = sharedNow() - a.slot * SECOND_HAND.every
+  return t >= 0 && t < SECOND_HAND.windUp + SECOND_HAND.strike ? { kind: a.kind, left: Math.max(0, SECOND_HAND.windUp - t) } : undefined
+}
+
+/** Scene, every frame while the second arm is out: its attack, if it is making one (the pose it wants), and what it does to its victim. */
+function secondHandPose(s: Second, dt: number): ArmPose | undefined {
+  if (!SECOND_HAND.attacks || !fighting || phase === 'down') {
+    secondAttack = undefined
+    return undefined
+  }
+  const now = sharedNow()
+  const slot = Math.floor(now / SECOND_HAND.every)
+  const t = now - slot * SECOND_HAND.every
+  if (!secondAttack || secondAttack.slot !== slot) secondAttack = t < 0.5 ? pickSecond(slot) : undefined // only from the start of a slot
+  const a = secondAttack
+  if (!a || t >= SECOND_TOTAL) return undefined
+  const W = SECOND_HAND.windUp
+  const K = SECOND_HAND.strike
+  const H = a.kind === 'grab' && a.caught ? SECOND_HAND.hold : 0
+  const mine = a.victim === myId()
+  // sounds, once each, as it goes
+  const stage = t < W ? 0 : t < W + K ? 1 : 2
+  if (stage > a.heard) {
+    if (stage === 0) {
+      playSound('servo', { pitch: 0.85 })
+      blendClip(s.hand, 'Open')
+    } else if (stage === 1) {
+      if (a.kind === 'grab') {
+        playSound('clamp', { pitch: 1.1 })
+        blendClip(s.hand, 'Clench')
+      } else playSound('portal', { pitch: 1.7, volume: 0.7 }) // the swish of the swipe
+    } else blendClip(s.hand, 'Idle')
+    a.heard = stage
+  }
+  // while it winds up it follows its victim; it strikes where they were when the strike began
+  if (t < W) {
+    const p = playerPosition(a.victim)
+    if (p) a.at = Vector3.create(p.x, p.y, p.z)
+  }
+  const half = SECOND_HAND.swipeArc / 2
+  let aim: { pose: ArmPose; yaw: number } | undefined
+  let follow = 6 // how fast the turn follows (per second)
+  if (t < W) aim = secondAim(Vector3.add(a.at, Vector3.create(0, 4, 0)), a.kind === 'swipe' ? -half : 0)
+  else if (t < W + K) {
+    const f = (t - W) / K
+    follow = 30
+    aim = a.kind === 'swipe' ? secondAim(Vector3.add(a.at, Vector3.create(0, 1, 0)), -half + 2 * half * f) : secondAim(Vector3.add(a.at, Vector3.create(0, 4 - 3 * f, 0)), 0)
+  } else if (t < W + K + H) aim = secondAim(secondFist(a, (t - W - K) / Math.max(0.01, H)), 0)
+  // the victim's own scene: hit, held, thrown
+  if (mine && !a.struck && t >= W + K * (a.kind === 'swipe' ? 0.5 : 1)) {
+    a.struck = true
+    const me = playerPosition(a.victim)
+    const near = !!me && Math.hypot(me.x - a.at.x, me.y - a.at.y, me.z - a.at.z) <= SECOND_HAND.hitRadius
+    if (near && a.kind === 'swipe') {
+      cancelClimb()
+      knock(a.at, SECOND_HAND.knockIn, SECOND_HAND.knockUp)
+      playSound('hit', { pitch: 0.55, volume: 1 })
+    } else if (near) {
+      cancelClimb()
+      a.caught = true
+    }
+  }
+  if (!mine && !a.struck && t >= W + K) {
+    a.struck = true
+    // everyone else's scene: does it look like it caught them? (it holds them up if so)
+    const p = playerPosition(a.victim)
+    a.caught = a.kind === 'grab' && !!p && Math.hypot(p.x - a.at.x, p.y - a.at.y, p.z - a.at.z) <= SECOND_HAND.hitRadius
+  }
+  if (mine && a.caught && !a.thrown) {
+    const f = (t - W - K) / SECOND_HAND.hold
+    if (f >= 1) {
+      a.thrown = true
+      knock(secondFist(a, 1), SECOND_HAND.throwIn, SECOND_HAND.throwUp)
+    } else {
+      a.step += dt
+      if (a.step >= 0.05) {
+        a.step = 0
+        movePlayerTo({ newRelativePosition: secondFist(a, Math.max(0, f)) }).catch(() => {})
+      }
+    }
+  }
+  if (!aim) return undefined
+  secondYaw += (aim.yaw - secondYaw) * Math.min(1, dt * follow)
+  return aim.pose
+}
+
+/** Where a caught player is held: lifted up and in towards the middle as the hold goes on (f: 0..1). */
+function secondFist(a: SecondAttack, f: number): Vector3 {
+  const e = ease(f)
+  const out = Math.atan2(a.at.z - CENTER, a.at.x - CENTER)
+  return Vector3.create(a.at.x - Math.cos(out) * 4 * e, a.at.y + 1 + 6 * e, a.at.z - Math.sin(out) * 4 * e)
+}
+
+/** Throw this player in towards the middle of the arena (and up), from about `from`. */
+function knock(from: Vector3, inward: number, up: number) {
+  const out = Math.atan2(from.z - CENTER, from.x - CENTER)
+  Physics.applyImpulseToPlayer(Vector3.create(-Math.cos(out) * inward, up, -Math.sin(out) * inward))
 }
 
 /**

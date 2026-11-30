@@ -7,9 +7,10 @@ import { bossHealth, startBossFight, reinforceBoss, reviveBoss, setBossFighting,
 import { openStartDoor, closeStartDoor } from './startRoom'
 import { inExtraction, openExtractionDoor, closeExtractionDoor, launchDropship } from './extraction'
 import { resetCheckpoint } from './respawn'
-import { setSealLevel } from './modules'
+import { setSealLevel, rebuildWall, dropEverything } from './modules'
 import { dropWeapon } from './weapons'
 import { BOSS, EXTRACTION, ROUND, UNLOCK } from './config'
+import { boardNewRound, boardRoundOver } from './leaderboard'
 
 // ============================================================================================
 // Rounds. A round is one fight, and it can be won:
@@ -207,6 +208,7 @@ function homeCheckSystem(dt: number) {
 
 function newRound(now: number, counting: boolean) {
   reviveBoss()
+  rebuildWall() // the whole wall back, as it was built
   out.clear()
   outOf = 0
   outDirty = true
@@ -239,6 +241,7 @@ function decide(dt: number) {
     } else if (now - s.at >= ROUND.countdown) {
       const players = Math.max(1, here)
       startBossFight(players)
+      boardNewRound()
       s.phase = 'fight'
       s.at = now
       s.players = players
@@ -257,6 +260,8 @@ function decide(dt: number) {
     } else if (now - s.at >= ROUND.fightTime) {
       // out of time with the arm still standing: the players lose this one
       s.took = ROUND.fightTime
+      dropEverything() // lost: the whole wall goes into the portal
+      boardRoundOver(scenePlayers().map((p) => p.id), [], 0) // out of time: scores for the damage done, no extractions
       s.phase = 'lost'
       s.at = now
       dirty = true
@@ -297,6 +302,8 @@ function decide(dt: number) {
     if (everyone || now - s.at >= ROUND.fightTime) {
       s.took = Math.max(0, now - s.at - cutBy) // the time it really took, not counting the cut
       s.phase = out.size > 0 ? 'won' : 'lost'
+      if (s.phase === 'lost') dropEverything()
+      boardRoundOver(players.map((p) => p.id), [...out], ROUND.fightTime - (now - s.at))
       s.at = now
       outOf = Math.max(outOf, out.size)
       outDirty = true

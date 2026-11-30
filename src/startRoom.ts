@@ -36,6 +36,15 @@ function doorwayFillers() {
     MeshRenderer.setBox(e)
     Material.setPbrMaterial(e, { albedoColor: Color4.create(0.07, 0.075, 0.09, 1), metallic: 0.75, roughness: 0.5 })
   }
+  // and under the doorway, a dark plate across the whole opening: the ring catwalk's edge is a
+  // curve and the lab's threshold is straight, which leaves a thin wedge of nothing between them
+  // towards each side of the door (the portal's glow showed through it). Its top is a hair below
+  // both floors, so where they are, they are seen; where they are not, it is.
+  const sill = engine.addEntity()
+  Transform.create(sill, { position: Vector3.create(CENTER + 63.25, 22.385 - 0.2, CENTER), scale: Vector3.create(1.9, 0.4, 12.0) })
+  MeshRenderer.setBox(sill)
+  MeshCollider.setBox(sill)
+  Material.setPbrMaterial(sill, { albedoColor: Color4.create(0.06, 0.065, 0.08, 1), metallic: 0.7, roughness: 0.55 })
 }
 
 function model(file: string, lift = 0) {

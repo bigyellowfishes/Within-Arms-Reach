@@ -184,6 +184,32 @@ export const EVOLVE = {
 }
 
 /**
+ * The second hand (it grows out of the turret at EVOLVE.secondArmAt). Every `every` seconds it
+ * goes for someone on the wall behind the first arm: a swipe (knocks them off wherever they
+ * stand) or, `grabChance` of the time, a grab (held up, then thrown in towards the portal).
+ */
+export const SECOND_HAND = {
+  attacks: true,
+  every: 7,
+  grabChance: 0.4,
+  /** Seconds: reaching out to the target, the strike (the sweep, or the hand closing), holding a caught player, going back. */
+  windUp: 1.4,
+  strike: 0.45,
+  hold: 1.1,
+  back: 1.6,
+  /** Degrees it can turn either side of straight out behind the first arm, and the arc a swipe sweeps across its target. */
+  maxYaw: 75,
+  swipeArc: 40,
+  /** A player within this many metres of where they stood when it struck is hit. */
+  hitRadius: 5,
+  /** Impulses (as the jump pad's): a swipe knocks them in towards the middle and up; a grab throws them. */
+  knockIn: 18,
+  knockUp: 9,
+  throwIn: 26,
+  throwUp: 8
+}
+
+/**
  * The carousel special attack. Every floor (everything between two ring catwalks; the rings
  * themselves stay put) turns round the wall as one, one floor at a time, one clockwise, the
  * next anticlockwise, in a random order. Players on a floor are carried round with it.
@@ -315,8 +341,9 @@ export const SOUND = {
   volume: {
     gun_pistol: 0.7, gun_rifle: 0.55, gun_scatter: 0.85, gun_launcher: 0.9, explosion: 1, beam_loop: 0.4, beam_zap: 0.45,
     hit: 0.35, hit_weak: 0.6, overheat: 0.5, pickup: 0.7, raise: 0.45, lower: 0.4, scope: 0.4,
-    servo: 0.5, clamp: 0.8, alarm_loop: 0.22, power_down: 0.9, power_up: 0.6,
-    beep: 0.5, door: 0.8, win: 0.8, portal: 0.7, lab_loop: 0.25, engine_loop: 0.5, intro: 0.8
+    servo: 0.9, clamp: 1, alarm_loop: 0.22, power_down: 0.9, power_up: 0.8,
+    arm_loop: 0.5, wall_loop: 0.75, shift: 0.9, lose: 1, extract: 0.9,
+    beep: 0.5, door: 0.8, win: 0.8, portal: 0.7, lab_loop: 0.25, engine_loop: 0.5, intro: 0.8, soundtrack: 0.45
   } as Record<string, number>
 }
 
@@ -380,6 +407,17 @@ export const BOSS = {
   spotDrain: 0.08,
   /** Seconds the arm takes to fold down once beaten. */
   collapseTime: 4
+}
+
+/**
+ * A round's score, for the leaderboard (src/leaderboard.ts): points for each point of damage done
+ * to the arm, and for getting aboard the dropship, a bonus plus points for each second left on the
+ * clock when the round ended.
+ */
+export const SCORE = {
+  perDamage: 1,
+  extraction: 1000,
+  perSecondLeft: 5
 }
 
 /** The HUD (src/ui.tsx). */

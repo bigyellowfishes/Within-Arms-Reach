@@ -1,8 +1,9 @@
 import ReactEcs, { ReactEcsRenderer, UiEntity, ScreenInsetArea, InteractableArea } from '@dcl/sdk/react-ecs'
 import { Color4 } from '@dcl/sdk/math'
+import { InputAction, TouchScreenControls } from '@dcl/sdk/ecs'
 import { getPlayer } from '@dcl/sdk/players'
 import { isMobile } from '@dcl/sdk/platform'
-import { bossHealth, isBossDown, isHuntingMe, isOnTakenPiece, grabCountdown, GRAB_REACH_TIME, bossVictim, isSpinning, isInvulnerable, specialAttack, weakSpotsOnline, bossEvolution } from './boss'
+import { bossHealth, isBossDown, isHuntingMe, isOnTakenPiece, grabCountdown, GRAB_REACH_TIME, bossVictim, isSpinning, isInvulnerable, specialAttack, weakSpotsOnline, bossEvolution, secondHandOnMe } from './boss'
 import { sincePortal } from './respawn'
 import { roundHud, escapedIds } from './round'
 import { serverAlive } from './clock'
@@ -10,8 +11,11 @@ import { myId, scenePlayers } from './sync'
 import { weaponHud, setTouchFire } from './weapons'
 import { rampDistance } from './extraction'
 import { isTopSealed, sinceTopSealBlocked, floorsTurning, sealedFrom } from './modules'
-import { jumpPadHud, throwJumpPad } from './jumppad'
+import { jumpPadHud } from './jumppad'
 import { HUD, ROUND } from './config'
+import { leaderboard, BoardRow } from './leaderboard'
+import { audioSettings, setAudio, AudioKind, playSound } from './sound'
+import { GLYPHS, GlyphTier } from './glyphs'
 
 // ============================================================================================
 // The HUD, as designed on the "Boss Fight HUD" canvas: smoked gunmetal panels with hairline edges
@@ -44,18 +48,27 @@ import { HUD, ROUND } from './config'
 // half as big again as it was laid out for, so phones get their own shape, which it leaves alone.
 // The renderer reads these every frame, and whether this is a phone is only known a moment after
 // the scene starts, so they are worked out as read.
-const HUD_SCALE = 4 / 3 // drawn at 75%
+const HUD_SCALE = 4 / 3 // desktop: drawn at 75%. Phones are drawn full size: smaller is too small to read or tap.
 const SCREEN = {
   get virtualWidth() {
-    return Math.round((isMobile() ? 2400 : 1920) * HUD_SCALE)
+    return isMobile() ? 2400 : Math.round(1920 * HUD_SCALE)
   },
   get virtualHeight() {
-    return Math.round(1080 * HUD_SCALE)
-  }
+    return isMobile() ? 1080 : Math.round(1080 * HUD_SCALE)
+  },
+  // The HUD covers the whole screen, so shades, red edges and the scope reach the edges of a
+  // phone too; what must stay clear of the notch and rounded corners (the panels, the buttons)
+  // sits inside a ScreenInsetArea. On desktop the safe area is the whole screen anyway.
+  screenInset: 'none' as const
 }
 
 export function setupUi() {
   ReactEcsRenderer.setUiRenderer(hud, SCREEN)
+  // On phones, Decentraland's own on-screen buttons (jump, E, F, the pointer, 1 to 4) and its
+  // crosshair are hidden: the scene draws its own (mobileControls below), which press the same
+  // inputs. Its joystick stays. Nothing changes on desktop.
+  TouchScreenControls.hideAll()
+  TouchScreenControls.hideCrosshair()
 }
 
 // ------------------------------------------------------------------ palette and type
@@ -81,11 +94,74 @@ const MONO = 'assets/fonts/JetBrainsMono-Bold.ttf'
 const TEX = 'assets/textures/hud/'
 
 type Align = 'middle-left' | 'middle-center' | 'middle-right' | 'top-left' | 'top-center'
-type TextOpts = { font?: 'display' | 'mono' | 'body'; align?: Align; w?: number; h?: number }
+type Face = 'display' | 'mono' | 'body'
+type TextOpts = { font?: Face; align?: Align; w?: number; h?: number }
 
-/** One line of text. Display and mono fall back to the engine's own sans and mono if their font files cannot be loaded. */
+// ------------------------------------------------------------------ text as images on phones
+// The phone app does not load a scene's font files, so on phones every line of text is drawn as
+// images instead: each character is cut from a white atlas of the same font (assets/textures/hud/
+// glyphs, baked by tools/ui_atlas.py) and tinted. Body text uses Instrument Sans Bold. Desktop
+// keeps real text. A string with a character the atlas lacks (an unusual name) falls back to text.
+
+/** The baked size to draw `size` from: the smallest at least as big, so nothing is shrunk much. */
+function tierFor(face: Face, size: number): GlyphTier {
+  const tiers = GLYPHS[face]
+  for (const t of tiers) if (t.px >= size * 0.9) return t
+  return tiers[tiers.length - 1]
+}
+
+function bakeable(face: Face, value: string) {
+  const g = GLYPHS[face][0].g
+  for (const ch of value) if (ch !== ' ' && !g[ch]) return false
+  return true
+}
+
+/** How wide `value` is drawn at `size`, in HUD units. */
+function runWidth(t: GlyphTier, value: string, size: number) {
+  let x = 0
+  for (const ch of value) x += ch === ' ' ? t.space : t.g[ch][6]
+  return x * size
+}
+
+/** The glyphs of one line, placed absolutely from (x0, y0), the top left of its line box. */
+function glyphs(t: GlyphTier, value: string, size: number, color: Color4, x0: number, y0: number, key: string) {
+  const out: any[] = []
+  let x = 0
+  let i = 0
+  for (const ch of value) {
+    if (ch === ' ') {
+      x += t.space
+      continue
+    }
+    const g = t.g[ch]
+    out.push(
+      <UiEntity
+        key={`${key}${i++}`}
+        uiTransform={{ positionType: 'absolute', position: { left: x0 + (x + g[4]) * size, top: y0 + t.top * size }, width: g[5] * size, height: t.cell * size }}
+        uiBackground={{ texture: { src: t.src }, textureMode: 'stretch', uvs: [g[0], g[1], g[0], g[3], g[2], g[3], g[2], g[1]], color }}
+      />
+    )
+    x += g[6]
+  }
+  return out
+}
+
+/** One line of text drawn from the atlas, laid out like T's text would be. */
+function imageLine(value: string, size: number, color: Color4, face: Face, o: TextOpts) {
+  const t = tierFor(face, size)
+  const tw = runWidth(t, value, size)
+  const w = Math.max(o.w ?? 0, tw)
+  const h = Math.max(o.h ?? Math.round(size * 1.25), t.line * size)
+  const align = o.align ?? 'middle-left'
+  const x0 = align.endsWith('left') ? 0 : align.endsWith('right') ? w - tw : (w - tw) / 2
+  const y0 = align.startsWith('top') ? 0 : (h - t.line * size) / 2
+  return <UiEntity uiTransform={{ width: w, height: h, flexShrink: 0 }}>{glyphs(t, value, size, color, x0, y0, 'g')}</UiEntity>
+}
+
+/** One line of text. On phones it is drawn as images (above); on desktop, in the game's fonts. */
 function T(value: string, size: number, color: Color4, o: TextOpts = {}) {
   const font = o.font ?? 'body'
+  if (isMobile() && bakeable(font, value)) return imageLine(value, size, color, font, o)
   return (
     <UiEntity
       uiTransform={{ width: o.w ?? 'auto', height: o.h ?? Math.round(size * 1.25), flexShrink: 0 }}
@@ -95,10 +171,33 @@ function T(value: string, size: number, color: Color4, o: TextOpts = {}) {
         color,
         textAlign: o.align ?? 'middle-left',
         font: font === 'mono' ? 'monospace' : 'sans-serif',
-        ...(font === 'display' ? { fontSrc: DISPLAY } : font === 'mono' ? { fontSrc: MONO } : {})
+        // a name the atlas cannot draw: on phones, Google Fonts families close to ours
+        ...(font === 'display' ? { fontSrc: isMobile() ? 'Anton' : DISPLAY } : font === 'mono' ? { fontSrc: isMobile() ? 'JetBrains Mono' : MONO } : {})
       }}
     />
   )
+}
+
+/** A paragraph wrapped to `w`, top left. Drawn as images on phones, like T. */
+function P(value: string, size: number, color: Color4, w: number, h: number, font: Face = 'body') {
+  if (isMobile() && bakeable(font, value)) {
+    const t = tierFor(font, size)
+    const lines: string[] = []
+    let cur = ''
+    for (const word of value.split(' ')) {
+      const next = cur ? `${cur} ${word}` : word
+      if (cur && runWidth(t, next, size) > w) {
+        lines.push(cur)
+        cur = word
+      } else cur = next
+    }
+    if (cur) lines.push(cur)
+    const step = size * 1.2
+    const all: any[] = []
+    lines.forEach((ln, n) => all.push(...glyphs(t, ln, size, color, 0, n * step + (step - t.line * size) / 2, `l${n}-`)))
+    return <UiEntity uiTransform={{ width: w, height: Math.max(h, lines.length * step), flexShrink: 0 }}>{all}</UiEntity>
+  }
+  return <UiEntity uiTransform={{ width: w, height: h }} uiText={{ value, fontSize: size, color, textAlign: 'top-left', textWrap: 'wrap', ...(font === 'display' ? { fontSrc: DISPLAY } : font === 'mono' ? { fontSrc: MONO, font: 'monospace' as const } : {}) }} />
 }
 
 /** A hazard-style corner tick on a panel. */
@@ -292,7 +391,7 @@ function objectivePanel() {
         </UiEntity>
         {round.escaped
           ? T('EXTRACTED', 46, GREEN, { font: 'display', h: 54 })
-          : <UiEntity uiTransform={{ width: 372, height: 92 }} uiText={{ value: 'GET ABOARD THE DROPSHIP', fontSize: 44, color: INK, textAlign: 'top-left', fontSrc: DISPLAY, textWrap: 'wrap' }} />}
+          : P('GET ABOARD THE DROPSHIP', 44, INK, 372, 92, 'display')}
         <UiEntity
           uiTransform={{ width: 372, height: 52, margin: { top: 6 } }}
           uiText={{ value: round.escaped ? 'Waiting for the others to get aboard.' : `Top of the wall, above the lab. Up the ramp and into the cabin.${d !== undefined ? `  ${Math.round(d)} M` : ''}`, fontSize: 18, color: SOFT, textAlign: 'top-left', textWrap: 'wrap' }}
@@ -337,37 +436,13 @@ function objectivePanel() {
   )
 }
 
-function subjectsPanel() {
-  const round = roundHud()
-  const list = subjects(round.phase).slice(0, 6)
-  if (!list.length) return null
-  return (
-    <UiEntity uiTransform={{ width: 420, padding: { left: 24, right: 24, top: 16, bottom: 14 }, flexDirection: 'column', borderWidth: 1, borderColor: EDGE }} uiBackground={{ color: PANEL }}>
-      {Tick('tr', HAZARD)}
-      <UiEntity uiTransform={{ width: 372, flexDirection: 'row', justifyContent: 'space-between', margin: { bottom: 6 } }}>
-        {T('SUBJECTS', 14, SOFT, { font: 'mono' })}
-        {T(String(scenePlayers().length), 14, SOFT, { font: 'mono', align: 'middle-right' })}
-      </UiEntity>
-      {list.map((p) => (
-        <UiEntity key={p.id} uiTransform={{ width: 372, height: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-          <UiEntity uiTransform={{ flexDirection: 'column' }}>
-            {T(nameOf(p.id), 18, INK, { w: 240, h: 24 })}
-            {T(`SUBJECT ${subjectNumber(p.id)}`, 12, MUTED, { font: 'mono', w: 240, h: 16 })}
-          </UiEntity>
-          {Chip(p.status.text, p.status.color, p.status.filled)}
-        </UiEntity>
-      ))}
-    </UiEntity>
-  )
-}
-
 function gunPanel(compact = false) {
   const w = weaponHud()
   if (!w.spec) {
     return (
       <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 48, bottom: 44 }, width: 440, padding: { left: 22, right: 22, top: 16, bottom: 16 }, flexDirection: 'column', borderWidth: 1, borderColor: EDGE }} uiBackground={{ color: PANEL }}>
-        {T('UNARMED', 12, MUTED, { font: 'mono' })}
-        {T('Find a weapon on the catwalks. Run through one to take it.', 17, SOFT, { w: 396 })}
+        {T('UNARMED', 12, MUTED, { font: 'mono', h: 18 })}
+        <UiEntity uiTransform={{ margin: { top: 6 } }}>{T('Find a weapon on the catwalks. Run through one to take it.', 17, SOFT, { w: 396, h: 46 })}</UiEntity>
       </UiEntity>
     )
   }
@@ -461,7 +536,7 @@ function crosshair(scale = 1, mobile = false) {
         {showNumber ? (
           <UiEntity uiTransform={{ positionType: 'absolute', position: { left: box + 10 * scale, top: -30 * scale }, flexDirection: 'column' }}>
             {T(w.hitImmune ? 'IMMUNE' : `-${Math.round(w.hitDamage)}`, 44 * scale, zone, { font: 'display', w: 200 * scale })}
-            {w.hitImmune ? T('OVERLOADING', 13 * scale, MUTED, { font: 'mono', w: 200 * scale }) : w.hitZone === 'weak' ? T('WEAK SPOT', 13 * scale, RED_SOFT, { font: 'mono', w: 200 * scale }) : null}
+            {w.hitImmune ? T('OVERLOADING', (mobile ? 18 : 13) * scale, MUTED, { font: 'mono', w: 200 * scale }) : w.hitZone === 'weak' ? T('WEAK SPOT', (mobile ? 18 : 13) * scale, RED_SOFT, { font: 'mono', w: 200 * scale }) : null}
           </UiEntity>
         ) : null}
         {w.scopeBlocked ? (
@@ -483,7 +558,7 @@ function huntedOverlay(mobile: boolean) {
   return stage([
     <UiEntity key="v" uiTransform={{ positionType: 'absolute', position: { top: 0, left: 0 }, width: '100%', height: '100%' }} uiBackground={{ texture: { src: `${TEX}vignette.png` }, textureMode: 'stretch' }} />,
     <UiEntity key="f" uiTransform={{ positionType: 'absolute', position: { top: 22, left: 22, right: 22, bottom: 22 }, borderWidth: 3, borderColor: rgba('#FF4A33', 0.85) }} />,
-    <UiEntity key="m" uiTransform={{ positionType: 'absolute', position: { top: mobile ? 200 : 250, left: 0 }, width: '100%', flexDirection: 'column', alignItems: 'center' }}>
+    <UiEntity key="m" uiTransform={{ positionType: 'absolute', position: { top: mobile ? 250 : 250, left: 0 }, width: '100%', flexDirection: 'column', alignItems: 'center' }}>
       {T(piece ? 'THE HAND IS TAKING YOUR PLATFORM' : 'THE HAND IS REACHING FOR YOU', mobile ? 30 : 18, RED_SOFT, { font: 'mono', align: 'middle-center', w: 1200 })}
       {T('MOVE', mobile ? 150 : 120, RED, { font: 'display', align: 'middle-center', w: 1200, h: mobile ? 170 : 130 })}
     </UiEntity>,
@@ -523,8 +598,10 @@ function alerts(mobile: boolean) {
   const round = roundHud()
   if (round.phase !== 'fight' && round.phase !== 'escape') return null
   if (isHuntingMe()) return null // MOVE says enough
-  const lines =
-    isSpinning() || floorsTurning()
+  const second = secondHandOnMe()
+  const lines = second
+    ? { over: second.kind === 'grab' ? 'THE SECOND HAND IS REACHING FOR YOU' : 'THE SECOND HAND IS SWINGING AT YOU', big: second.left > 0 ? `MOVE ${second.left.toFixed(1)}` : 'MOVE', color: RED }
+    : isSpinning() || floorsTurning()
       ? {
           over: isInvulnerable() ? 'THE ARM IS OVERLOADING · IT CANNOT BE HURT' : isSpinning() ? 'THE ARM IS OVERLOADING' : 'HOLD ON',
           big: specialAttack() === 'shuffle' ? 'THE WALL IS SHIFTING' : 'THE FLOORS ARE TURNING',
@@ -541,7 +618,7 @@ function alerts(mobile: boolean) {
             : undefined
   if (!lines) return null
   return stage(
-    <UiEntity uiTransform={{ positionType: 'absolute', position: { top: mobile ? 200 : 250, left: 0 }, width: '100%', flexDirection: 'column', alignItems: 'center' }}>
+    <UiEntity uiTransform={{ positionType: 'absolute', position: { top: mobile ? 250 : 250, left: 0 }, width: '100%', flexDirection: 'column', alignItems: 'center' }}>
       {T(lines.over, mobile ? 30 : 18, lines.color, { font: 'mono', align: 'middle-center', w: 1400 })}
       {T(lines.big, mobile ? 110 : 90, lines.color, { font: 'display', align: 'middle-center', w: 1800, h: mobile ? 124 : 100 })}
     </UiEntity>
@@ -660,6 +737,166 @@ function scopeView() {
   )
 }
 
+// ================================================================== the menu
+// A MENU button, top right, always there; it opens a panel in the middle of the screen with three
+// pages: who is playing now (and what is happening to them), the leaderboard (most extractions,
+// highest score: kept by the server, src/leaderboard.ts) and this player's audio settings.
+type MenuTab = 'players' | 'board' | 'audio'
+let menuOpen = false
+let menuTab: MenuTab = 'players'
+
+function clickSound() {
+  playSound('beep', { volume: 0.5, pitch: 1.4 })
+}
+
+function menuButtonEl(mobile: boolean) {
+  const w = mobile ? 230 : 150
+  const h = mobile ? 86 : 50
+  return (
+    <UiEntity
+      uiTransform={{ positionType: 'absolute', position: { right: mobile ? 30 : 48, top: mobile ? 24 : 40 }, width: w, height: h, alignItems: 'center', justifyContent: 'center', borderWidth: mobile ? 2 : 1, borderColor: menuOpen ? HAZARD : EDGE }}
+      uiBackground={{ color: menuOpen ? rgba('#2A2208', 0.9) : PANEL }}
+      onMouseDown={() => {
+        menuOpen = !menuOpen
+        clickSound()
+      }}
+    >
+      {Tick('tr', HAZARD)}
+      {T(menuOpen ? 'CLOSE' : 'MENU', mobile ? 34 : 20, menuOpen ? HAZARD : INK, { font: 'mono', align: 'middle-center', w })}
+    </UiEntity>
+  )
+}
+
+/** A clickable box with a label. */
+function Btn(label: string, w: number, h: number, size: number, lit: boolean, onDown: () => void, key?: string) {
+  return (
+    <UiEntity
+      key={key ?? label}
+      uiTransform={{ width: w, height: h, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: lit ? HAZARD : rgba('#FFFFFF', 0.3), margin: { right: 10 } }}
+      uiBackground={{ color: lit ? rgba('#F0B21F', 0.22) : rgba('#FFFFFF', 0.04) }}
+      onMouseDown={() => {
+        onDown()
+        clickSound()
+      }}
+    >
+      {T(label, size, lit ? HAZARD : INK, { font: 'mono', align: 'middle-center', w })}
+    </UiEntity>
+  )
+}
+
+function playersPage(k: number, W: number, rows = 10) {
+  const round = roundHud()
+  const list = subjects(round.phase)
+  const shown = list.slice(0, rows)
+  return (
+    <UiEntity uiTransform={{ width: W, flexDirection: 'column' }}>
+      {T(`${list.length} PLAYING NOW`, 18 * k, MUTED, { font: 'mono', h: 34 * k })}
+      {shown.map((p) => (
+        <UiEntity key={p.id} uiTransform={{ width: W, height: 52 * k, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderWidth: { bottom: 1, top: 0, left: 0, right: 0 }, borderColor: rgba('#FFFFFF', 0.08) }}>
+          <UiEntity uiTransform={{ flexDirection: 'row', alignItems: 'center' }}>
+            {T(nameOf(p.id), 22 * k, p.me ? HAZARD : INK, { w: 460 * k, h: 30 * k })}
+            {T(`SUBJECT ${subjectNumber(p.id)}`, 15 * k, MUTED, { font: 'mono', w: 240 * k })}
+          </UiEntity>
+          {Chip(p.status.text, p.status.color, p.status.filled, 15 * k)}
+        </UiEntity>
+      ))}
+      {list.length > shown.length ? T(`+ ${list.length - shown.length} MORE`, 16 * k, MUTED, { font: 'mono', h: 34 * k }) : null}
+    </UiEntity>
+  )
+}
+
+function boardColumn(title: string, rows: BoardRow[], unit: string, k: number, w: number) {
+  const me = myId()
+  return (
+    <UiEntity uiTransform={{ width: w, flexDirection: 'column' }}>
+      {T(title, 18 * k, HAZARD, { font: 'mono', h: 36 * k })}
+      {rows.length ? (
+        rows.map((r, i) => (
+          <UiEntity key={r.id} uiTransform={{ width: w, height: 42 * k, flexDirection: 'row', alignItems: 'center', borderWidth: { bottom: 1, top: 0, left: 0, right: 0 }, borderColor: rgba('#FFFFFF', 0.08) }}>
+            {T(String(i + 1).padStart(2, '0'), 16 * k, i === 0 ? HAZARD : MUTED, { font: 'mono', w: 50 * k })}
+            {T(r.id === me ? 'You' : r.name.length > 20 ? r.name.slice(0, 19) + '…' : r.name, 20 * k, r.id === me ? HAZARD : INK, { w: w - 210 * k })}
+            {T(`${r.value}${unit}`, 18 * k, SOFT, { font: 'mono', align: 'middle-right', w: 150 * k })}
+          </UiEntity>
+        ))
+      ) : (
+        T('Nobody yet. Be the first.', 18 * k, MUTED, { h: 40 * k })
+      )}
+    </UiEntity>
+  )
+}
+
+function boardPage(k: number, W: number, rows = 10) {
+  const b = leaderboard()
+  const half = (W - 40 * k) / 2
+  return (
+    <UiEntity uiTransform={{ width: W, flexDirection: 'column' }}>
+      <UiEntity uiTransform={{ width: W, flexDirection: 'row', justifyContent: 'space-between' }}>
+        {boardColumn('MOST EXTRACTIONS', b.x.slice(0, rows), '', k, half)}
+        {boardColumn('HIGHEST SCORE', b.b.slice(0, rows), '', k, half)}
+      </UiEntity>
+      {T('Score: damage to the arm, plus a bonus and time left on the clock if you make it aboard.', 15 * k, MUTED, { h: 40 * k, w: W })}
+    </UiEntity>
+  )
+}
+
+function audioRow(label: string, kind: AudioKind, k: number, W: number) {
+  const v = audioSettings()[kind]
+  const step = (d: number) => setAudio(kind, v + d)
+  return (
+    <UiEntity key={kind} uiTransform={{ width: W, height: 76 * k, flexDirection: 'row', alignItems: 'center' }}>
+      {T(label, 22 * k, INK, { w: 220 * k })}
+      {Btn('-', 64 * k, 52 * k, 26 * k, false, () => step(-0.1), kind + '-')}
+      <UiEntity uiTransform={{ margin: { right: 10 } }}>{Segments(10, Math.round(v * 10), HAZARD, W - 220 * k - 2 * 74 * k - 140 * k, 26 * k, 4)}</UiEntity>
+      {Btn('+', 64 * k, 52 * k, 26 * k, false, () => step(0.1), kind + '+')}
+      {T(`${Math.round(v * 100)}%`, 20 * k, SOFT, { font: 'mono', align: 'middle-right', w: 100 * k })}
+    </UiEntity>
+  )
+}
+
+function audioPage(k: number, W: number) {
+  const a = audioSettings()
+  const muted = a.master === 0
+  return (
+    <UiEntity uiTransform={{ width: W, flexDirection: 'column' }}>
+      {audioRow('EVERYTHING', 'master', k, W)}
+      {audioRow('MUSIC', 'music', k, W)}
+      {audioRow('EFFECTS', 'effects', k, W)}
+      <UiEntity uiTransform={{ margin: { top: 16 * k }, flexDirection: 'row' }}>
+        {Btn(muted ? 'UNMUTE' : 'MUTE ALL', 240 * k, 56 * k, 20 * k, muted, () => setAudio('master', muted ? 1 : 0), 'mute')}
+      </UiEntity>
+    </UiEntity>
+  )
+}
+
+function menuLayer(mobile: boolean) {
+  const button = mobile ? <ScreenInsetArea key="mb">{menuButtonEl(mobile)}</ScreenInsetArea> : <InteractableArea key="mb">{menuButtonEl(mobile)}</InteractableArea>
+  if (!menuOpen) return full([button])
+  const k = mobile ? 1.6 : 1
+  const W = Math.round(1040 * k)
+  const tab = (t: MenuTab, label: string) => Btn(label, 240 * k, 56 * k, 20 * k, menuTab === t, () => (menuTab = t), t)
+  return full([
+    // the shade behind, edge to edge: tapping it closes the menu
+    <UiEntity key="shade" uiTransform={LAYER} uiBackground={{ color: rgba('#06090D', 0.55) }} onMouseDown={() => (menuOpen = false)} />,
+    <UiEntity key="panel" uiTransform={{ ...LAYER, justifyContent: 'center', alignItems: 'center' }}>
+      <UiEntity uiTransform={{ width: W + 80 * k, padding: { left: 40 * k, right: 40 * k, top: 30 * k, bottom: 36 * k }, flexDirection: 'column', borderWidth: 1, borderColor: rgba('#FFFFFF', 0.22) }} uiBackground={{ color: rgba('#0C1015', 0.96) }}>
+        {Tick('tl', HAZARD, 20)}
+        {Tick('br', HAZARD, 20)}
+        <UiEntity uiTransform={{ width: W, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', margin: { bottom: 18 * k } }}>
+          {T('MENU', 52 * k, INK, { font: 'display', h: 62 * k })}
+          {Btn('CLOSE', 160 * k, 52 * k, 20 * k, false, () => (menuOpen = false), 'close')}
+        </UiEntity>
+        <UiEntity uiTransform={{ width: W, flexDirection: 'row', margin: { bottom: 22 * k } }}>
+          {tab('players', 'PLAYERS')}
+          {tab('board', 'LEADERBOARD')}
+          {tab('audio', 'AUDIO')}
+        </UiEntity>
+        {menuTab === 'players' ? playersPage(k, W, mobile ? 7 : 10) : menuTab === 'board' ? boardPage(k, W, mobile ? 7 : 10) : audioPage(k, W)}
+      </UiEntity>
+    </UiEntity>,
+    button
+  ])
+}
+
 function desktop() {
   const share = tick()
   const round = roundHud()
@@ -673,8 +910,7 @@ function desktop() {
     inLab || over ? null : <UiEntity key="arm" uiTransform={{ ...LAYER, flexDirection: 'column', alignItems: 'center' }}>{armPanel(share)}</UiEntity>,
     inLab || over ? null : (
       <InteractableArea key="side">
-        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 48, top: 40 }, width: 420, flexDirection: 'column' }}>
-          {subjectsPanel()}
+        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 48, top: 112 }, width: 420, flexDirection: 'column' }}>
           {objectivePanel()}
         </UiEntity>
         {tipPanel()}
@@ -683,7 +919,8 @@ function desktop() {
       </InteractableArea>
     ),
     <UiEntity key="lab" uiTransform={LAYER}>{labScreen(false)}</UiEntity>,
-    <UiEntity key="result" uiTransform={LAYER}>{resultScreen(false)}</UiEntity>
+    <UiEntity key="result" uiTransform={LAYER}>{resultScreen(false)}</UiEntity>,
+    <UiEntity key="menu" uiTransform={LAYER}>{menuLayer(false)}</UiEntity>
   ])
 }
 
@@ -691,16 +928,52 @@ function desktop() {
 // Laid out on the same 1920 x 1080 virtual screen, at about 2.3 times the size of the phone
 // design, so everything is big enough to read and to tap. The bottom corners are left to
 // Decentraland's joystick (left) and buttons (right).
-function touchButton(label: string, size: number, color: Color4, lit: boolean, down: () => void, up?: () => void, aria?: string) {
+function touchButton(label: string, size: number, color: Color4, lit: boolean, down?: () => void, up?: () => void, aria?: string, bind?: InputAction[]) {
   return (
     <UiEntity
       uiTransform={{ width: size, height: size, borderRadius: size / 2, borderWidth: 4, borderColor: color, alignItems: 'center', justifyContent: 'center', margin: { left: 24 } }}
       uiBackground={{ color: lit ? Color4.create(color.r, color.g, color.b, 0.4) : rgba('#0C1015', 0.75) }}
+      uiInputBinding={bind ? { actions: bind } : undefined}
       onMouseDown={down}
       onMouseUp={up}
     >
-      {T(label || aria || '', size > 180 ? 54 : 30, INK, { font: size > 180 ? 'display' : 'mono', align: 'middle-center', w: size })}
+      {T(label || aria || '', size > 180 ? 54 : size > 150 ? 36 : 30, INK, { font: size > 180 ? 'display' : 'mono', align: 'middle-center', w: size })}
     </UiEntity>
+  )
+}
+
+/**
+ * The scene's own touch controls, bottom right, in place of Decentraland's (hidden in setupUi):
+ * FIRE (the pointer, held while pressed), JUMP and PAD (F: throw a jump pad, with the charges
+ * left). Guns are taken by running through them, so there is no USE (E) button.
+ * The buttons are never taken off the screen once shown (not for the menu, the results or the
+ * lab): each holds a UiInputBinding, and the phone app suspends a scene after a few errors a
+ * minute, so the scene never asks it to release a removed binding. The menu draws over them. Each presses the same input the native button would, so
+ * everything that listens for it works as before. Shown whenever the player can move, in the
+ * lab too; not over the menu or the results.
+ */
+function mobileControls(armed: boolean, gun: Color4, inLab: boolean) {
+  const pad = jumpPadHud()
+  return (
+    <ScreenInsetArea key="controls">
+      <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 36, bottom: 36 }, width: 600, height: 560 }}>
+        {/* FIRE, the big one, bottom right */}
+        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 0, bottom: 0 } }}>
+          {touchButton(armed ? 'FIRE' : 'TAP', 260, armed ? gun : rgba('#FFFFFF', 0.5), false, () => setTouchFire(armed), () => setTouchFire(false), undefined, [InputAction.IA_POINTER])}
+        </UiEntity>
+        {/* JUMP, to its left */}
+        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 290, bottom: 0 } }}>
+          {touchButton('JUMP', 180, INK, false, undefined, undefined, undefined, [InputAction.IA_JUMP])}
+        </UiEntity>
+        {/* PAD (F), above FIRE, with its charges */}
+        {/* (in the lab too, dimmed: it is never removed, see above) */}
+        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 40, bottom: 300 }, flexDirection: 'row', alignItems: 'center' }}>
+          {T(pad.nowhere && !inLab ? 'NO FLOOR THERE' : '', 24, AMBER, { font: 'mono', w: 260, align: 'middle-right' })}
+          <UiEntity uiTransform={{ margin: { right: 4 } }}>{T(inLab ? '' : `${pad.charges}`, 34, PAD_COLOR, { font: 'mono', w: 30, align: 'middle-right' })}</UiEntity>
+          {touchButton('PAD', 150, inLab ? MUTED : PAD_COLOR, false, undefined, undefined, undefined, [InputAction.IA_SECONDARY])}
+        </UiEntity>
+      </UiEntity>
+    </ScreenInsetArea>
   )
 }
 
@@ -712,18 +985,17 @@ function mobileHud() {
   const over = round.phase === 'won' || round.phase === 'lost'
   const escaping = round.phase === 'escape'
   const late = round.left <= 30
-  const hunted = subjects(round.phase).filter((p) => p.status.text === 'HUNTED').length
   const gun = w.spec ? Color4.create(w.spec.color[0], w.spec.color[1], w.spec.color[2], 1) : INK
   const top = !inLab && !over
   return full([
     <UiEntity key="scope" uiTransform={LAYER}>{scopeView()}</UiEntity>,
     <UiEntity key="hunt" uiTransform={LAYER}>{huntedOverlay(true)}</UiEntity>,
     <UiEntity key="alert" uiTransform={LAYER}>{alerts(true)}</UiEntity>,
-    <UiEntity key="cross" uiTransform={LAYER}>{crosshair(0.8, true)}</UiEntity>,
+    <UiEntity key="cross" uiTransform={LAYER}>{crosshair(1.2, true)}</UiEntity>,
     top ? (
       <ScreenInsetArea key="safe">
         {/* objective, top right under the subjects (the top left is Decentraland's profile and chat buttons) */}
-        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 30, top: 110 }, padding: { left: 26, right: 26, top: 14, bottom: 14 }, flexDirection: 'column', alignItems: 'flex-end', borderWidth: 2, borderColor: escaping ? rgba('#3DFF7A', 0.5) : EDGE }} uiBackground={{ color: PANEL }}>
+        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 30, top: 128 }, padding: { left: 26, right: 26, top: 14, bottom: 14 }, flexDirection: 'column', alignItems: 'flex-end', borderWidth: 2, borderColor: escaping ? rgba('#3DFF7A', 0.5) : EDGE }} uiBackground={{ color: PANEL }}>
           {T(escaping ? (round.escaped ? 'ABOARD · EXTRACTED' : 'GET ABOARD THE DROPSHIP') : w.spec ? 'DESTROY THE ARM' : 'FIND A WEAPON', 40, escaping ? GREEN : INK, { font: 'display', h: 48, align: 'middle-right' })}
           {escaping ? <UiEntity uiTransform={{ margin: { top: 10 } }}>{Segments(Math.max(1, round.escapedOf), round.escapedCount, GREEN, 420, 18, 8)}</UiEntity> : null}
           {escaping ? T(`${round.escapedCount} OF ${round.escapedOf} ABOARD`, 24, SOFT, { font: 'mono', align: 'middle-right' }) : null}
@@ -736,7 +1008,7 @@ function mobileHud() {
               {T('UNTIL THE DROPSHIP LEAVES', 22, RED_SOFT, { font: 'mono', align: 'middle-center', w: 520 })}
             </UiEntity>
           ) : (
-            <UiEntity uiTransform={{ width: 800, flexDirection: 'column' }}>
+            <UiEntity uiTransform={{ width: 852, flexDirection: 'column', padding: { left: 24, right: 24, top: 10, bottom: 12 }, borderWidth: 2, borderColor: EDGE }} uiBackground={{ color: PANEL }}>
               <UiEntity uiTransform={{ width: 800, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
                 {T('CONTAINMENT ARM', 40, INK, { font: 'display', h: 48 })}
                 {T(clock(round.left), 44, late ? RED : INK, { font: 'mono', align: 'middle-right', h: 48 })}
@@ -752,13 +1024,8 @@ function mobileHud() {
             </UiEntity>
           )}
         </UiEntity>
-        {/* subjects chip, top right */}
-        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 30, top: 24 }, padding: { left: 24, right: 24, top: 16, bottom: 16 }, flexDirection: 'row', alignItems: 'center', borderWidth: 2, borderColor: EDGE }} uiBackground={{ color: PANEL }}>
-          {T(escaping ? 'ARM DESTROYED' : `${scenePlayers().length} SUBJECT${scenePlayers().length === 1 ? '' : 'S'}`, 30, escaping ? GREEN : SOFT, { font: escaping ? 'display' : 'mono' })}
-          {!escaping && hunted ? <UiEntity uiTransform={{ margin: { left: 14 } }}>{Chip(`${hunted} HUNTED`, RED, true, 24)}</UiEntity> : null}
-        </UiEntity>
         {/* the gun strip, bottom centre, between the joystick and the buttons */}
-        <UiEntity uiTransform={{ positionType: 'absolute', position: { left: 0, bottom: 40 }, width: '100%', flexDirection: 'row', justifyContent: 'center' }}>
+        <UiEntity uiTransform={{ positionType: 'absolute', position: { left: 420, bottom: 36 }, width: 900, flexDirection: 'row', justifyContent: 'center' }}>
         {w.spec ? (
           <UiEntity uiTransform={{ width: 860, padding: { left: 28, right: 28, top: 16, bottom: 18 }, flexDirection: 'column', borderWidth: 2, borderColor: EDGE }} uiBackground={{ color: PANEL }}>
             <UiEntity uiTransform={{ width: 804, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -775,22 +1042,12 @@ function mobileHud() {
           </UiEntity>
         )}
         </UiEntity>
-        {/* our buttons: above Decentraland's own, on the right */}
-        {/* PAD: throws a jump pad (always there, armed or not), left of FIRE */}
-        <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 330, bottom: 540 }, flexDirection: 'row', alignItems: 'center' }}>
-          {jumpPadHud().nowhere ? T('NO FLOOR THERE', 24, AMBER, { font: 'mono', w: 260, align: 'middle-right' }) : null}
-          <UiEntity uiTransform={{ margin: { right: 14 } }}>{T(`${jumpPadHud().charges}`, 34, PAD_COLOR, { font: 'mono', w: 30, align: 'middle-right' })}</UiEntity>
-          {touchButton('PAD', 130, PAD_COLOR, false, () => throwJumpPad())}
-        </UiEntity>
-        {w.spec && w.raised ? (
-          <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 60, bottom: 540 }, flexDirection: 'row', alignItems: 'flex-end' }}>
-            {touchButton('FIRE', 220, gun, false, () => setTouchFire(true), () => setTouchFire(false))}
-          </UiEntity>
-        ) : null}
       </ScreenInsetArea>
     ) : null,
     <UiEntity key="lab" uiTransform={LAYER}>{labScreen(true)}</UiEntity>,
-    <UiEntity key="result" uiTransform={LAYER}>{resultScreen(true)}</UiEntity>
+    <UiEntity key="result" uiTransform={LAYER}>{resultScreen(true)}</UiEntity>,
+    <UiEntity key="controls" uiTransform={LAYER}>{mobileControls(!!w.spec && w.raised, gun, inLab)}</UiEntity>,
+    <UiEntity key="menu" uiTransform={LAYER}>{menuLayer(true)}</UiEntity>
   ])
 }
 

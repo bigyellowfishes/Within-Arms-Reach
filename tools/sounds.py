@@ -420,13 +420,14 @@ SOUNDS = {
     "engine_loop": engine_loop,
 }
 
-# Recorded sounds (licensed from Envato: assets/sounds/SOURCES.md) have replaced these, so they are
+# Recorded sounds (licensed from Envato, or supplied: assets/sounds/SOURCES.md) have replaced these, so they are
 # not written here any more. Each is still made, and thrown away, so that the random numbers the
 # others draw stay as they were and every sound still written comes out exactly as before.
 RECORDED = {
     "beam_loop", "beam_zap", "explosion", "overheat", "raise", "lower", "scope",
     "alarm_loop", "servo", "clamp", "power_down", "power_up", "beep", "door", "win", "portal",
     "lab_loop", "engine_loop",
+    "pickup", "hit_weak",  # supplied by Matt, 30 Nov 2026 (assets/sounds/SOURCES.md)
 }
 
 if __name__ == "__main__":

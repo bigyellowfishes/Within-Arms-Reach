@@ -8,7 +8,7 @@ import { sincePortal } from './respawn'
 import { roundHud, escapedIds } from './round'
 import { serverAlive } from './clock'
 import { myId, scenePlayers } from './sync'
-import { weaponHud, setTouchFire } from './weapons'
+import { weaponHud, setTouchFire, blockShooting } from './weapons'
 import { rampDistance } from './extraction'
 import { isTopSealed, sinceTopSealBlocked, floorsTurning, sealedFrom } from './modules'
 import { jumpPadHud } from './jumppad'
@@ -92,6 +92,8 @@ const CLEAR = Color4.create(0, 0, 0, 0)
 const DISPLAY = 'assets/fonts/BigShouldersDisplay-Black.ttf'
 const MONO = 'assets/fonts/JetBrainsMono-Bold.ttf'
 const TEX = 'assets/textures/hud/'
+// The objective once armed (long: drawn over two lines)
+const OBJECTIVE_ARMED = 'DESTROY THE STRONG ARM OF THE LAW'
 
 type Align = 'middle-left' | 'middle-center' | 'middle-right' | 'top-left' | 'top-center'
 type Face = 'display' | 'mono' | 'body'
@@ -361,13 +363,13 @@ function armPanel(share: number) {
     <UiEntity uiTransform={{ width: 900, margin: { top: 34 }, flexDirection: 'column', alignItems: 'center' }}>
       {escaping ? (
         <UiEntity uiTransform={{ width: 900, height: 58, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: rgba('#3DFF7A', 0.45) }} uiBackground={{ color: PANEL }}>
-          {T('CONTAINMENT ARM DESTROYED', 32, GREEN, { font: 'display', align: 'middle-center', w: 900 })}
+          {T('STRONG ARM OF THE LAW DESTROYED', 32, GREEN, { font: 'display', align: 'middle-center', w: 900 })}
         </UiEntity>
       ) : (
         <UiEntity uiTransform={{ width: 900, flexDirection: 'column' }}>
           <UiEntity uiTransform={{ width: 900, height: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
             <UiEntity uiTransform={{ flexDirection: 'row', alignItems: 'center' }}>
-              {T('CONTAINMENT ARM', 34, INK, { font: 'display', w: 290 })}
+              {T('STRONG ARM OF THE LAW', 30, INK, { font: 'display', w: 330 })}
               {round.phase === 'fight' ? (isSpinning() ? Chip('OVERLOAD', HAZARD, true, 14) : hunted ? Chip('LOCKED ON YOU', RED, true, 14) : T('HUNTING', 14, RED_SOFT, { font: 'mono', w: 120 })) : null}
               {round.phase === 'fight' && bossEvolution().stage >= 2 && bossEvolution().armour > 0.01 ? <UiEntity uiTransform={{ margin: { left: 8 } }}>{Chip(`ARMOUR ${Math.round(bossEvolution().armour * 100)}%`, AMBER, false, 14)}</UiEntity> : null}
             </UiEntity>
@@ -389,7 +391,7 @@ function armPanel(share: number) {
           {Tick('tl', late ? RED : HAZARD, 12)}
           {Tick('tr', late ? RED : HAZARD, 12)}
           {T(clock(round.left), late ? 64 : 52, late ? RED : INK, { font: 'mono', align: 'middle-center', w: 220 })}
-          {T(round.phase === 'escape' ? 'UNTIL THE DROPSHIP LEAVES' : 'UNTIL CONTAINMENT', 12, late ? RED_SOFT : MUTED, { font: 'mono', align: 'middle-center', w: 260 })}
+          {T(round.phase === 'escape' ? 'UNTIL THE DROPSHIP LEAVES' : 'UNTIL DEATH', 12, late ? RED_SOFT : MUTED, { font: 'mono', align: 'middle-center', w: 260 })}
         </UiEntity>
       ) : null}
     </UiEntity>
@@ -413,7 +415,7 @@ function objectivePanel() {
           : P('GET ABOARD THE DROPSHIP', 44, INK, 372, 92, 'display')}
         <UiEntity
           uiTransform={{ width: 372, height: 52, margin: { top: 6 } }}
-          uiText={{ value: round.escaped ? 'Waiting for the others to get aboard.' : `Top of the wall, above the lab. Up the ramp and into the cabin.${d !== undefined ? `  ${Math.round(d)} M` : ''}`, fontSize: 18, color: SOFT, textAlign: 'top-left', textWrap: 'wrap' }}
+          uiText={{ value: round.escaped ? 'Waiting for the others to get aboard.' : `Top of the tower, above the prison. Up the ramp and into the cabin.${d !== undefined ? `  ${Math.round(d)} M` : ''}`, fontSize: 18, color: SOFT, textAlign: 'top-left', textWrap: 'wrap' }}
         />
         <UiEntity uiTransform={{ width: 372, height: 1, margin: { top: 10, bottom: 10 } }} uiBackground={{ color: TRACK }} />
         <UiEntity uiTransform={{ width: 372, flexDirection: 'row', justifyContent: 'space-between' }}>
@@ -437,7 +439,7 @@ function objectivePanel() {
         <UiEntity uiTransform={{ width: 10, height: 10, margin: { right: 10 } }} uiBackground={{ color: HAZARD }} />
         {T('OBJECTIVE', 14, SOFT, { font: 'mono' })}
       </UiEntity>
-      {T(armed ? 'DESTROY THE ARM' : 'FIND A WEAPON', 46, INK, { font: 'display', h: 56 })}
+      {armed ? P(OBJECTIVE_ARMED, 40, INK, 372, 96, 'display') : T('FIND A WEAPON', 46, INK, { font: 'display', h: 56 })}
       <UiEntity
         uiTransform={{ width: 372, height: 52 }}
         uiText={{ value: armed ? 'Weak spots glow red. Hit them while the hand reaches for someone.' : 'Guns float on the catwalks. Run through one to take it.', fontSize: 18, color: SOFT, textAlign: 'top-left', textWrap: 'wrap' }}
@@ -468,7 +470,7 @@ function gunPanel(compact = false) {
   const [r, g, b] = w.spec.color
   const gun = Color4.create(r, g, b, 1)
   const kind = w.spec.model.split('gun_')[1]?.split('.')[0] ?? 'rifle'
-  const label = !w.raised ? 'LOWERED' : w.locked ? 'OVERHEATED · COOLING' : w.reload > 0 ? 'RELOADING' : w.spec.mode === 'beam' && w.ramp > 1.05 ? `BEAM ×${w.ramp.toFixed(1)}` : `${w.spec.mode.toUpperCase()} · ${w.spec.damage * (w.spec.pellets || 1)} DMG`
+  const label = !w.raised ? 'LOWERED' : w.locked ? 'OVERHEATED · COOLING' : w.reload > 0 ? 'RELOADING' : w.spec.mode === 'beam' && w.ramp > 1.05 ? `BEAM × ${w.ramp.toFixed(1)}` : `${w.spec.mode.toUpperCase()} · ${w.spec.damage * (w.spec.pellets || 1)} DMG`
   const labelColor = !w.raised ? MUTED : w.locked ? AMBER : gun
   // the launcher has no heat: its bar fills as it reloads instead, and once it overheats, empties as it cools
   const counted = !!w.spec.overheat
@@ -655,7 +657,7 @@ function labScreen(mobile: boolean) {
   const opensIn = round.opensIn
   const lit = opensIn === undefined ? 0 : Math.max(0, Math.min(8, Math.ceil((opensIn / ROUND.countdown) * 8)))
   const big = !awake ? 'WAKING THE SERVER' : opensIn === undefined ? 'STAND BY' : String(Math.ceil(opensIn))
-  const over = !awake ? 'THE LAB IS POWERING UP' : 'BLAST DOOR OPENS IN'
+  const over = !awake ? 'THE ESCAPE TOWER IS PREPARING' : 'BLAST DOOR OPENS IN'
   return stage([
     <UiEntity key="s" uiTransform={{ positionType: 'absolute', position: { top: 0, left: 0 }, width: '100%', height: '100%' }} uiBackground={{ color: rgba('#06090D', 0.62) }} />,
     <UiEntity key="h1" uiTransform={LAYER}>{hazardBar(true)}</UiEntity>,
@@ -668,7 +670,7 @@ function labScreen(mobile: boolean) {
     <UiEntity key="b" uiTransform={{ positionType: 'absolute', position: { top: mobile ? 520 : 560, left: 0 }, width: '100%', flexDirection: 'row', justifyContent: 'center' }}>
       {briefCard('01', 'FIND A WEAPON', 'Five guns float on the catwalks. Run through one to take it.', HAZARD, mobile)}
       {briefCard('02', 'DESTROY THE ARM', 'Shoot its glowing weak spots. Keep moving: if it catches you, it throws you into the portal.', RED, mobile)}
-      {briefCard('03', 'ESCAPE', `Climb to the top of the wall and get aboard the dropship. You have ${Math.round(ROUND.fightTime / 60)} minutes.`, GREEN, mobile)}
+      {briefCard('03', 'ESCAPE', `Climb to the top of the tower and get aboard the dropship. You have ${Math.round(ROUND.fightTime / 60)} minutes.`, GREEN, mobile)}
     </UiEntity>,
     mobile ? null : (
       <UiEntity key="k" uiTransform={{ positionType: 'absolute', position: { top: 880, left: 0 }, width: '100%', flexDirection: 'row', justifyContent: 'center' }}>
@@ -685,7 +687,7 @@ function resultScreen(mobile: boolean) {
   if (round.phase !== 'won' && round.phase !== 'lost') return null
   const won = round.phase === 'won' && round.escaped
   const title = won ? 'EXTRACTED' : round.phase === 'won' ? 'LEFT BEHIND' : 'SUBJECT CONTAINED'
-  const line = won ? 'You made it aboard. Containment lost.' : round.phase === 'won' ? `Time ran out. ${round.escapedCount} of ${round.escapedOf} escaped without you.` : 'Time ran out. The arm keeps the lab.'
+  const line = won ? 'You have escaped!' : round.phase === 'won' ? `Time ran out. ${round.escapedCount} of ${round.escapedOf} escaped without you.` : 'Time ran out. The arm keeps the lab.'
   const color = won ? GREEN : RED
   const me = myId()
   const stat = (label: string, value: string, c: Color4 = INK) => (
@@ -1018,7 +1020,9 @@ function mobileHud() {
       <ScreenInsetArea key="safe">
         {/* objective, top right under the subjects (the top left is Decentraland's profile and chat buttons) */}
         <UiEntity uiTransform={{ positionType: 'absolute', position: { right: 30, top: 128 }, padding: { left: 26, right: 26, top: 14, bottom: 14 }, flexDirection: 'column', alignItems: 'flex-end', borderWidth: 2, borderColor: escaping ? rgba('#3DFF7A', 0.5) : EDGE }} uiBackground={{ color: PANEL }}>
-          {T(escaping ? (round.escaped ? 'ABOARD · EXTRACTED' : 'GET ABOARD THE DROPSHIP') : w.spec ? 'DESTROY THE ARM' : 'FIND A WEAPON', 40, escaping ? GREEN : INK, { font: 'display', h: 48, align: 'middle-right' })}
+          {!escaping && w.spec
+            ? P(OBJECTIVE_ARMED, 38, INK, 440, 92, 'display') // long: two lines, clear of the arm bar
+            : T(escaping ? (round.escaped ? 'ABOARD · EXTRACTED' : 'GET ABOARD THE DROPSHIP') : 'FIND A WEAPON', 40, escaping ? GREEN : INK, { font: 'display', h: 48, align: 'middle-right' })}
           {escaping ? <UiEntity uiTransform={{ margin: { top: 10 } }}>{Segments(Math.max(1, round.escapedOf), round.escapedCount, GREEN, 420, 18, 8)}</UiEntity> : null}
           {escaping ? T(`${round.escapedCount} OF ${round.escapedOf} ABOARD`, 24, SOFT, { font: 'mono', align: 'middle-right' }) : null}
         </UiEntity>
@@ -1032,7 +1036,7 @@ function mobileHud() {
           ) : (
             <UiEntity uiTransform={{ width: 852, flexDirection: 'column', padding: { left: 24, right: 24, top: 10, bottom: 12 }, borderWidth: 2, borderColor: EDGE }} uiBackground={{ color: PANEL }}>
               <UiEntity uiTransform={{ width: 800, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                {T('CONTAINMENT ARM', 40, INK, { font: 'display', h: 48 })}
+                {T('STRONG ARM OF THE LAW', 40, INK, { font: 'display', h: 48 })}
                 {T(clock(round.left), 44, late ? RED : INK, { font: 'mono', align: 'middle-right', h: 48 })}
               </UiEntity>
               <UiEntity uiTransform={{ width: 800, height: 30, padding: 4, borderWidth: 2, borderColor: rgba('#FFFFFF', 0.24) }} uiBackground={{ color: PANEL }}>
@@ -1073,4 +1077,7 @@ function mobileHud() {
   ])
 }
 
-export const hud = () => (isMobile() || HUD.mobileLayout ? mobileHud() : desktop())
+export const hud = () => {
+  blockShooting(menuOpen) // no shooting from behind the menu
+  return isMobile() || HUD.mobileLayout ? mobileHud() : desktop()
+}

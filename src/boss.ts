@@ -570,7 +570,12 @@ let attacksDone = Math.floor(Math.random() * 2) // which of SPECIAL.attacks come
 let carousel: { ring: number; dir: 1 | -1 }[] = []
 let carouselNextAt = 0
 
-/** The arm's pose this frame (its joints' angles and the telescope's reach): the soundscape hears it move. */
+/** What the hand is busy with: a player, or a platform (the soundscape picks the sound of the carry by it). */
+export function grabbing(): 'player' | 'platform' {
+  return mode === 'player' ? 'player' : 'platform'
+}
+
+/** The arm's pose this frame (its joints' angles and the telescope's reach). */
 export function armPose(): ArmPose {
   return current
 }
@@ -947,7 +952,7 @@ function secondHandPose(s: Second, dt: number): ArmPose | undefined {
   const stage = t < W ? 0 : t < W + K ? 1 : 2
   if (stage > a.heard) {
     if (stage === 0) {
-      playSound('servo', { pitch: 0.85 })
+      playSound('arm_reach', { pitch: 1.12, volume: 0.6 }) // lighter than the first arm's
       blendClip(s.hand, 'Open')
     } else if (stage === 1) {
       if (a.kind === 'grab') {
@@ -1598,6 +1603,7 @@ let hideBox: Entity | undefined
 let carryCam: Entity | undefined
 let carryLook: Entity | undefined
 let camOn = false
+const CARRY_CAM_MAX_R = 57 // how far from the middle the carry camera may go (metres)
 let camAt = Vector3.Zero()
 let lookAt = Vector3.Zero()
 function carryView(dt: number) {
@@ -1622,7 +1628,12 @@ function carryView(dt: number) {
   if (mine && fist) {
     // behind the fist (out towards the wall it came from), above it, and a little to one side
     const a = Math.atan2(fist.z - CENTER, fist.x - CENTER)
-    const want = Vector3.create(fist.x + Math.cos(a) * 13 + Math.cos(a + Math.PI / 2) * 5, fist.y + 7, fist.z + Math.sin(a) * 13 + Math.sin(a + Math.PI / 2) * 5)
+    const raw = Vector3.create(fist.x + Math.cos(a) * 13 + Math.cos(a + Math.PI / 2) * 5, fist.y + 7, fist.z + Math.sin(a) * 13 + Math.sin(a + Math.PI / 2) * 5)
+    // never out through the wall (its face is at 63.1 m from the middle, its columns 1.4 m in from
+    // that): a fist caught near the wall is watched from just inside it instead
+    const out = Math.hypot(raw.x - CENTER, raw.z - CENTER)
+    const k = out > CARRY_CAM_MAX_R ? CARRY_CAM_MAX_R / out : 1
+    const want = Vector3.create(CENTER + (raw.x - CENTER) * k, raw.y, CENTER + (raw.z - CENTER) * k)
     if (!carryCam || !carryLook) {
       carryCam = engine.addEntity()
       carryLook = engine.addEntity()

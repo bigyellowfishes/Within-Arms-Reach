@@ -343,6 +343,7 @@ export const SOUND = {
     hit: 0.35, hit_weak: 0.6, overheat: 0.5, pickup: 0.7, raise: 0.45, lower: 0.4, scope: 0.4,
     servo: 0.9, clamp: 1, alarm_loop: 0.22, power_down: 0.9, power_up: 0.8,
     arm_loop: 0.5, wall_loop: 0.75, shift: 0.9, lose: 1, extract: 0.9,
+    arm_reach: 0.9, arm_return: 0.7, arm_lift: 0.9, arm_haul: 0.85, // servo moves after Matt's reference (tools/sounds_extra.py)
     beep: 0.5, door: 0.8, win: 0.8, portal: 0.7, lab_loop: 0.25, engine_loop: 0.5, intro: 0.8, soundtrack: 0.45
   } as Record<string, number>
 }

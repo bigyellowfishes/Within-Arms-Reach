@@ -349,6 +349,13 @@ export function toggleShootingMode() {
 
 // The on-screen FIRE button (phones): held down like the mouse button.
 let touchFire = false
+let menuBlockUntil = 0 // Date.now() until which the gun will not fire: the menu is (or was just) open
+
+/** The HUD, every frame: is the menu open? While it is, and for a moment after (the click that
+ * closes it), the gun does not fire. */
+export function blockShooting(menuOpen: boolean) {
+  if (menuOpen) menuBlockUntil = Date.now() + 300
+}
 let touchFireDown = false
 export function setTouchFire(on: boolean) {
   if (on && !touchFire) touchFireDown = true
@@ -1126,7 +1133,7 @@ function weaponSystem(dt: number) {
   const held = inputSystem.isPressed(InputAction.IA_POINTER) || touchFire
   const clicked = inputSystem.isTriggered(InputAction.IA_POINTER, PointerEventType.PET_DOWN) || touchFireDown
   touchFireDown = false
-  const wants = raised && (spec.mode === 'auto' || spec.mode === 'beam' ? held : clicked)
+  const wants = raised && Date.now() >= menuBlockUntil && (spec.mode === 'auto' || spec.mode === 'beam' ? held : clicked)
   const count = spec.overheat
   const nowS = Date.now() / 1000
   if (count) {

@@ -1,6 +1,6 @@
 import { engine } from '@dcl/sdk/ecs'
-import { playSound, loopSound, setupSound } from './sound'
-import { bossPhase, isSpinning, armPose, specialAttack } from './boss'
+import { playSound, loopSound, setupSound, stopSound, varied } from './sound'
+import { bossPhase, isSpinning, specialAttack, grabbing } from './boss'
 import { movingPieces } from './modules'
 import { isPursuing } from './searchlight'
 import { roundHud } from './round'
@@ -16,8 +16,8 @@ import { roundHud } from './round'
 //                 for the clock's last ten seconds, a fanfare when the arm is destroyed, a
 //                 rising chord for escaping, and an impact and a falling drone for anyone
 //                 left behind or contained when time runs out
-//   the arm       its motors whenever it moves (louder the faster), a wind-up as it reaches,
-//                 the hand shutting, an alarm for as long as it is
+//   the arm       a sound for each move, as long as the move: lunging out, lifting a player,
+//                 hauling a platform, swinging back; the hand shutting, an alarm for as long as it is
 //                 after somebody, its long run-down when beaten, its power-up for a new round
 //
 // Nothing here decides anything: it watches the round, the arm and the searchlight and plays
@@ -31,8 +31,6 @@ const INTRO_SECONDS = 23.5
 let fade = 1 // the soundtrack fading out when a round ends; it starts again from the top for the next
 const FADE_OUT = 6 // seconds (the results show for at least 10)
 let seenArm: string | undefined
-let lastPose: { T: number; S: number; E: number; W: number; ext: number } | undefined
-let motion = 0 // how hard the arm's motors are working, 0 to 1 (smoothed)
 let seenShuffle = false
 let lastBeep = 0
 
@@ -70,7 +68,9 @@ function soundscapeSystem(dt: number) {
     else if (round.phase === 'won' && round.escaped) playSound('extract') // aboard: a rush of air into a rising chord
     else if (round.phase === 'won' || round.phase === 'lost') playSound('lose') // left behind, or contained: an impact and a falling drone
     else if (seenRound !== undefined) {
-      // a new round: the arm powers back up and the door shuts
+      // a new round: the arm powers back up and the door shuts (and the escape music, longer
+      // than the results, stops)
+      stopSound('extract')
       playSound('power_up')
       playSound('door', { volume: 0.6 })
     }
@@ -80,23 +80,16 @@ function soundscapeSystem(dt: number) {
   // ---- the arm
   const arm = bossPhase()
   if (arm !== seenArm) {
-    if (arm === 'reach') playSound('servo')
+    // each move has its own sound, as long as the move, a little out of tune each time (its
+    // searching sways are silent)
+    if (arm === 'reach') playSound('arm_reach', { pitch: varied(0.05) })
     else if (arm === 'grab') playSound('clamp')
-    else if (arm === 'return') playSound('servo', { volume: 0.5, pitch: 0.8 })
+    else if (arm === 'carry') playSound(grabbing() === 'player' ? 'arm_lift' : 'arm_haul', { pitch: varied(0.04) })
+    else if (arm === 'return') playSound('arm_return', { pitch: varied(0.05) })
     else if (arm === 'down' && seenArm !== undefined) playSound('power_down')
     seenArm = arm
   }
   loopSound('alarm_loop', (isPursuing() || isSpinning()) && arm !== 'down')
-
-  // its motors, as loud as it is moving fast (degrees a second across its joints)
-  const pose = armPose()
-  if (lastPose && dt > 0) {
-    const turn = Math.abs(pose.T - lastPose.T) + Math.abs(pose.S - lastPose.S) + Math.abs(pose.E - lastPose.E) + Math.abs(pose.W - lastPose.W) + Math.abs(pose.ext - lastPose.ext) * 8
-    const want = arm === 'down' ? 0 : Math.min(1, turn / dt / 120)
-    motion += (want - motion) * Math.min(1, dt * (want > motion ? 8 : 3))
-  }
-  lastPose = { ...pose }
-  loopSound('arm_loop', motion > 0.03, 0.25 + 0.75 * motion)
 
   // the wall: a horn as a shift starts, then grinding while pieces are on the move (a shift, or
   // the whole wall dropping into the portal); one piece moved on its own makes no noise here

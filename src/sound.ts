@@ -26,7 +26,8 @@ const VOICES = {
   hit: 4, hit_weak: 3, overheat: 1, pickup: 1, raise: 1, lower: 1, scope: 1,
   servo: 1, clamp: 1, power_down: 1, power_up: 1, beep: 2, door: 1, win: 1, portal: 1,
   beam_loop: 1, alarm_loop: 1, lab_loop: 1, engine_loop: 1, intro: 1, soundtrack: 1,
-  arm_loop: 1, wall_loop: 1, shift: 1, lose: 1, extract: 1 // tools/sounds_extra.py
+  arm_loop: 1, wall_loop: 1, shift: 1, lose: 1, extract: 1,
+  arm_reach: 2, arm_return: 1, arm_lift: 1, arm_haul: 1 // the arm's movements, tools/sounds_extra.py
 }
 export type SoundName = keyof typeof VOICES
 
@@ -153,6 +154,16 @@ export function playSound(name: SoundName, opts: { at?: Vector3; volume?: number
     global: true,
     currentTime: voice.late ? 0.004 : 0
   })
+}
+
+/** Stop every voice of a sound that is playing now (a long one-shot that has outstayed its moment). */
+export function stopSound(name: SoundName) {
+  const p = pools.get(name)
+  if (!p) return
+  for (const v of p.voices) {
+    const a = AudioSource.getMutableOrNull(v.entity)
+    if (a && a.playing) a.playing = false
+  }
 }
 
 /** Start or stop a looping sound (calling it again with nothing changed does nothing). */

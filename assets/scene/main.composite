@@ -780,7 +780,7 @@
             "creator": "",
             "disableNearbyVoiceChat": false,
             "hideLandscapeTerrain": true,
-            "multiplayerServer": false,
+            "multiplayerServer": true,
             "logsPermissions": []
           }
         }

@@ -53,11 +53,31 @@ export const GRAB = {
 }
 
 export const PLATFORM_MOVES = {
-  /** Seconds of searching between platform moves: random in this range. */
+  /** Seconds of searching between the arm's own platform moves: random in this range. */
   everyMin: 20,
   everyMax: 40,
   /** Seconds a platform spends in the hand on its way to a new spot. */
-  moveTime: 6
+  moveTime: 6,
+  /**
+   * The wall also rearranges itself, all the time, whatever the arm is doing: every
+   * `selfEveryMin` to `selfEveryMax` seconds a piece pulls out and travels to a new place, taking
+   * `selfMoveTime` seconds, with at most `selfMax` pieces on the move at once (the arm's
+   * included). Lower the two "every" numbers for a busier wall. selfEnabled: false stops it.
+   */
+  selfEnabled: true,
+  selfEveryMin: 1.5,
+  selfEveryMax: 3.5,
+  selfMoveTime: 5,
+  selfMax: 6
+}
+
+export const AGGRO = {
+  /** The arm goes for whoever is hurting it. false: only for players the searchlight catches. */
+  enabled: true,
+  /** Damage a player must have done lately to draw it (a pistol on the hand does about 55 a second). */
+  threshold: 150,
+  /** How fast that fades when they stop shooting (damage forgotten per second). */
+  cooling: 25
 }
 
 export const SEARCH = {
@@ -129,8 +149,17 @@ export const LIFT = {
 export const ROUND = {
   /** Seconds in the starting lab before the blast door opens and the fight begins. */
   countdown: 8,
+  /**
+   * Seconds the players have, from the lab door opening, to destroy the arm and get into the
+   * dropship in the extraction bay at the top. The HUD counts this down.
+   */
+  fightTime: 300,
   /** Seconds the win is shown before the next round begins. */
   celebrate: 20,
+  /** Seconds the loss is shown, when the clock runs out, before the next round begins. */
+  lostShow: 10,
+  /** With nobody here for this many seconds, the round goes back to the start for whoever comes next. */
+  emptyReset: 30,
   /**
    * Where players are put back for a new round: the floor of the starting lab (scene metres;
    * the same box as the spawn point in scene.json), and the point they are turned to face.
@@ -151,13 +180,26 @@ export const SOUND = {
     gun_pistol: 0.7, gun_rifle: 0.55, gun_scatter: 0.85, gun_launcher: 0.9, explosion: 1, beam_loop: 0.4, beam_zap: 0.45,
     hit: 0.35, hit_weak: 0.6, overheat: 0.5, pickup: 0.7, raise: 0.45, lower: 0.4, scope: 0.4,
     servo: 0.5, clamp: 0.8, alarm_loop: 0.22, power_down: 0.9, power_up: 0.6,
-    beep: 0.5, door: 0.8, win: 0.8, portal: 0.7, lab_loop: 0.25
+    beep: 0.5, door: 0.8, win: 0.8, portal: 0.7, lab_loop: 0.25, engine_loop: 0.5
   } as Record<string, number>
 }
 
-export const CLOCK = {
-  /** Seconds between the leader publishing the shared clock. */
-  publishEvery: 3
+/** The Multiplayer Server (src/server.ts) and how each scene talks to it (src/link.ts). */
+export const SERVER = {
+  /** Seconds between the round messages the server sends when nothing has changed: its clock and its sign of life. */
+  pulse: 1,
+  /** Seconds between repeats of the arm's state, the wall and the guns, in case a scene missed one. */
+  repeat: 5,
+  /** The arm's health goes out at most this often while it is being shot (seconds). */
+  healthEvery: 0.2,
+  /** Seconds between a scene telling the server where its player is. */
+  posEvery: 0.2,
+  /** A scene says hello again this often until the server answers (it may be waking up: about 15 seconds). */
+  helloEvery: 5,
+  /** The most damage the server will take from one player in a second. More than any gun can do. */
+  maxDamagePerSecond: 3500,
+  /** The server passes on at most this many of one player's shots a second for the others to see. */
+  maxShotsPerSecond: 12
 }
 
 // ============================================================================================
@@ -183,6 +225,43 @@ export const BOSS = {
   weakDamage: 3,
   /** Seconds the arm takes to fold down once beaten. */
   collapseTime: 4
+}
+
+/** The HUD (src/ui.tsx). */
+export const HUD = {
+  /** Show the phone layout on a computer too, to try it out without a phone. */
+  mobileLayout: false
+}
+
+/** The extraction bay at the top of the wall (src/extraction.ts), which opens once the arm is destroyed. */
+export const EXTRACTION = {
+  /** Seconds its door takes to slide open. */
+  openTime: 3.5,
+  /** You are only out once you are this far into the dropship's cabin past the top of its ramp (metres). */
+  inset: 0.4,
+  /** Brightness of the green light in the dropship's cabin, of the green beacon in the airlock (it lights up the top ring through the door), and of each of the pad's two floodlights. */
+  lightIntensity: 40000,
+  beaconIntensity: 400000,
+  floodIntensity: 250000,
+  /** The dropship lifting off when the round is won: seconds of engines spooling up, seconds climbing, and the height it hovers at (metres; more would take its tail fins over the scene's height limit). */
+  spoolTime: 2,
+  climbTime: 4,
+  hover: 4
+}
+
+/** The arm blowing apart when it is beaten (src/wreck.ts). Only how it looks: nothing here changes the game. */
+export const WRECK = {
+  /** Seconds from the killing shot to the big blast. Until then, explosions run down the arm from the hand. */
+  blastAt: 1.8,
+  /** How big the big blast is, in metres across. */
+  size: 70,
+  /** Top speed the arm's sections are thrown outward (m/s). Fast enough that most go over the edge into the portal. */
+  partSpeed: 14,
+  /** Chunks of plating thrown out by the blast, and their top speed (m/s). */
+  chunks: 40,
+  chunkSpeed: 26,
+  /** Burning embers thrown out by the blast. */
+  embers: 40
 }
 
 export type WeaponKind = 'pistol' | 'rifle' | 'scatter' | 'launcher' | 'beam'
@@ -304,6 +383,8 @@ export const WEAPON_HANDLING = {
    * wrong way when held, these are the numbers to change.
    */
   holdOffset: [0, 0.02, 0.03] as [number, number, number],
+  /** Where another player's gun is shown, from their avatar's feet, turned with them: right, up, forward (metres). */
+  carryOffset: [0.3, 1.05, 0.35] as [number, number, number],
   holdTurn: [-90, 180, 0] as [number, number, number],
   /**
    * Shooting mode (a raised gun) holds the camera in first person, because the third person

@@ -161,6 +161,10 @@ BEHIND = R + 0.4   # how far the solids are sunk into the wall, so nothing is le
 # The blast door on the +X side opens on to the starting lab (blender/lab_room.py). In this
 # file's space that door is at angle pi (x = -63). It is four wall segments wide.
 DOORWAY = {"angle": math.pi, "half_angle": 2 * TAU / 128, "y0": 22.4, "y1": 31.2}
+# The extraction doorway, straight above it at the top of the wall (blender/lab_walls.py TD0, TD1):
+# its sill is the top ring's deck. The room behind it is the starting lab's, raised by RISE.
+RISE = 14 * (22.4 - WALK) / 3          # from the spawn ring (level 3) to the top ring (level 17)
+TOP_DOORWAY = {"y0": DOORWAY["y0"] + RISE, "y1": DOORWAY["y1"] + RISE}
 
 
 def P(r, a, h):
@@ -188,25 +192,31 @@ def build_wall():
         # the starting lab's doorway is left open: there the sheet is in two parts, below the
         # sill and above the head (the door leaves carry their own collision)
         doorway = abs((a0 + a1) / 2 - DOORWAY["angle"]) < DOORWAY["half_angle"]
-        for y0, y1 in ((0.0, DOORWAY["y0"]), (DOORWAY["y1"], TOP)) if doorway else ((0.0, TOP),):
+        spans = ((0.0, DOORWAY["y0"]), (DOORWAY["y1"], TOP_DOORWAY["y0"]), (TOP_DOORWAY["y1"], TOP)) if doorway else ((0.0, TOP),)
+        for y0, y1 in spans:
             a, b, c, d = P(R, a0, y0), P(R, a1, y0), P(R, a1, y1), P(R, a0, y1)
             if np.dot(np.cross(b - a, c - a), -(a + c) / 2 * np.array([1, 0, 1])) < 0:   # must face the centre
                 a, b, c, d = d, c, b, a
             tris += quad(a, b, c, d)
-    # the doorway's steel jambs and header (from blender/lab_walls.py), and the wall beside them
-    for side in (-1, 1):
-        z = side * 6.4
-        tris += block([[-BEHIND, DOORWAY["y0"], z - 0.48], [-62.03, DOORWAY["y0"], z - 0.48], [-62.03, 32.0, z - 0.48], [-BEHIND, 32.0, z - 0.48],
-                       [-BEHIND, DOORWAY["y0"], z + 0.48], [-62.03, DOORWAY["y0"], z + 0.48], [-62.03, 32.0, z + 0.48], [-BEHIND, 32.0, z + 0.48]])
-    tris += block([[-BEHIND, DOORWAY["y1"], -7.09], [-62.4, DOORWAY["y1"], -7.09], [-62.4, 32.0, -7.09], [-BEHIND, 32.0, -7.09],
-                   [-BEHIND, DOORWAY["y1"], 7.09], [-62.4, DOORWAY["y1"], 7.09], [-62.4, 32.0, 7.09], [-BEHIND, 32.0, 7.09]])
+    # each doorway's steel jambs and header (from blender/lab_walls.py), and the wall beside them
+    for rise in (0.0, RISE):
+        y0, y1, top = DOORWAY["y0"] + rise, DOORWAY["y1"] + rise, 32.0 + rise
+        for side in (-1, 1):
+            z = side * 6.4
+            tris += block([[-BEHIND, y0, z - 0.48], [-62.03, y0, z - 0.48], [-62.03, top, z - 0.48], [-BEHIND, top, z - 0.48],
+                           [-BEHIND, y0, z + 0.48], [-62.03, y0, z + 0.48], [-62.03, top, z + 0.48], [-BEHIND, top, z + 0.48]])
+        tris += block([[-BEHIND, y1, -7.09], [-62.4, y1, -7.09], [-62.4, top, -7.09], [-BEHIND, top, -7.09],
+                       [-BEHIND, y1, 7.09], [-62.4, y1, 7.09], [-62.4, top, 7.09], [-BEHIND, top, 7.09]])
     # ring beams: ledges that stick out of the wall
     # (one unbroken hoop each: top, front and underside, with its back sunk into the wall)
     hoop = 64
     for depth, z0, z1 in BEAMS:
         mid_r, mid_z = (R - depth + BEHIND) / 2, (z0 + z1) / 2
+        across_top_door = z0 < TOP_DOORWAY["y1"] and z1 > TOP_DOORWAY["y0"]
         for i in range(hoop):
             a0, a1 = TAU * i / hoop, TAU * (i + 1) / hoop
+            if across_top_door and abs((a0 + a1) / 2 - DOORWAY["angle"]) < DOORWAY["half_angle"]:
+                continue   # the gallery's sill and header beams stop either side of the extraction doorway
             ring0 = [P(R - depth, a0, z0), P(BEHIND, a0, z0), P(BEHIND, a0, z1), P(R - depth, a0, z1)]
             ring1 = [P(R - depth, a1, z0), P(BEHIND, a1, z0), P(BEHIND, a1, z1), P(R - depth, a1, z1)]
             mid = (P(mid_r, a0, mid_z) + P(mid_r, a1, mid_z)) / 2

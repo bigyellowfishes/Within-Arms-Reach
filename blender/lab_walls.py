@@ -8,7 +8,8 @@ Built in tiers like a real containment facility, standing right at the portal's 
   22.4-99m off-white composite panels (bevelled edges, corner bolts, grime) in three equal
            sections split by ring beams at ~48m and ~73.5m; 4 blast doors stand at its base (22.4-32m)
   99-117.4m the gallery block: continuous dark industrial wall with hazard skirting and
-           colour-coded pipes, then the recessed observation gallery
+           colour-coded pipes, then the recessed observation gallery. Above the starting lab's
+           door it is broken by the extraction doorway, from the top ring (108.27m) up 8.8m
   117.4-119.4m steel crown
 Steel columns carrying lamp housings stand around the room. Panel detail comes from small
 procedural textures (albedo + normal map) generated here, so the file stays small.
@@ -38,6 +39,13 @@ GAP = 0.05
 COLUMNS = 32
 DOOR_ANGLES = (0, 90, 180, 270)
 DOOR_SEGS = 4       # door width in panel columns (~12.4m)
+# The extraction doorway at the top of the wall, straight above the +X blast door (angle 180 here:
+# the scene shows this model turned half a turn). Its sill is the top ring's deck (level 17,
+# src/modules.ts levelY) and it is as tall as the doors below. blender/colliders.py leaves the same
+# gap in the wall's collision; src/extraction.ts puts the room and its door leaves behind it.
+TOP_DOOR_ANGLE = 180
+TD0 = 4.0 + 17 * (22.4 - 4.0) / 3   # 108.27m
+TD1 = TD0 + 8.8
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 col = bpy.context.scene.collection
@@ -335,11 +343,20 @@ def seg_in_door(i):
     return in_door((i + 0.5) * STEP)
 
 
+def seg_in_top_door(i):
+    diff = (math.degrees((i + 0.5) * STEP) - TOP_DOOR_ANGLE + 180) % 360 - 180
+    return abs(diff) < DOOR_SEGS * 360 / SEGMENTS / 2
+
+
 # ================================================================== build the wall
 # The gallery block (dark wall + observation gallery) originally stood on the walkway (4-22.4m).
 # It now sits unchanged on top of the white wall, starting at B; a plain dark wall fills 4-22.4m.
 # Dark backing shows through the seams; it's left out of the recessed windows.
 for i in range(SEGMENTS):
+    if seg_in_top_door(i):   # the extraction doorway is open: backing below its sill and above its head only
+        wall_quad(M_SEAM, BACK, i * STEP, (i + 1) * STEP, WALK, TD0)
+        wall_quad(M_SEAM, BACK, i * STEP, (i + 1) * STEP, TD1, TOP)
+        continue
     wall_quad(M_SEAM, BACK, i * STEP, (i + 1) * STEP, WALK, G0)
     wall_quad(M_SEAM, BACK, i * STEP, (i + 1) * STEP, G1, TOP)
 
@@ -350,6 +367,10 @@ for i in range(SEGMENTS):
     wall_quad(M_HAZARD, R - 0.01, a0, a1, B, B + 0.7, uv=(i % 8 / 8, 0, (i % 8 + 1) / 8, 1))
     if i % 2 == 0:  # two panels per face; the texture draws the seam
         for z0, z1 in ((B + 0.7, B + 5.3), (B + 5.3, B + 9.6)):
+            if seg_in_top_door(i) and z1 > TD0:   # stops at the extraction doorway's sill
+                v1 = (TD0 - z0) / (z1 - z0)
+                wall_quad(M_DARK, R, a0 + ga, a1 + STEP - ga, z0 + GAP / 2, TD0, uv=(0, 0, 2, v1))
+                continue
             wall_quad(M_DARK, R, a0 + ga, a1 + STEP - ga, z0 + GAP / 2, z1 - GAP / 2, uv=(0, 0, 2, 1))
 
 # blast doors: recessed slab, hazard band, steel frame, warning light.
@@ -368,12 +389,23 @@ for d in DOOR_ANGLES:
     radial_box(M_STEEL, c, hw * R + 0.9, R, R - 0.7, D + 8.8, DOOR_TOP)   # header
     radial_box(M_RED, c, 0.6, R - 0.7, R - 0.95, D + 8.95, D + 9.45)      # warning light
 
+# the extraction doorway: the same steel frame as the doors below, with no slab (its leaves are
+# separate models that slide open), and a sill plate across the gap down to the top ring's deck
+c = math.radians(TOP_DOOR_ANGLE)
+hw = DOOR_SEGS * STEP / 2
+for side in (-1, 1):
+    radial_box(M_STEEL, c + side * (hw + 0.004), 0.45, R, R - 0.7, TD0, TD1 + 0.8)
+radial_box(M_STEEL, c, hw * R + 0.9, R, R - 0.7, TD1, TD1 + 0.8)            # header
+radial_box(M_GUN, c, hw * R, R + 0.35, R - 0.3, TD0 - 0.12, TD0)          # sill plate
+
 # service pipes in the top dark wall, colour coded
 for (z, rad, standoff), m in zip(((B + 3.0, 0.24, 0.45), (B + 3.65, 0.17, 0.4), (B + 4.15, 0.15, 0.38)), PIPE_MATS):
     pipe(m, standoff, z, rad)
 
 # --- gallery block, part 2: recessed control rooms behind tinted glass
 for i in range(SEGMENTS):
+    if seg_in_top_door(i):
+        continue   # the extraction doorway
     a0, a1 = i * STEP, (i + 1) * STEP
     wall_quad(M_INTERIOR, R + 0.8, a0, a1, G0, G1, uv=((i % 6) / 6, 0, (i % 6 + 1) / 6, 1))
     wall_quad(M_GLASS, R + 0.35, a0, a1, G0, G1)
@@ -415,8 +447,8 @@ WHITE_BEAMS = [WHITE0 + (PANEL_TOP - WHITE0) * k / 3 for k in (1, 2)]   # ~48m a
 for zb in WHITE_BEAMS:  # ring beams splitting the white wall into three equal sections
     ring_beam(M_STEEL, 0.45, zb - 0.4, zb + 0.4, segs=96)
 ring_beam(M_GUN, 0.7, B - 0.8, B)             # ledge the gallery block stands on
-ring_beam(M_GUN, 0.7, B + 9.6, G0)            # dark wall cap / gallery sill
-ring_beam(M_GUN, 0.6, G1, G1 + 0.8)           # gallery header
+ring_beam(M_GUN, 0.7, B + 9.6, G0, skip=seg_in_top_door)            # dark wall cap / gallery sill
+ring_beam(M_GUN, 0.6, G1, G1 + 0.8, skip=seg_in_top_door)           # gallery header
 ring_beam(M_GUN, 1.0, G1 + 0.8, TOP, segs=96) # crown
 for k in range(COLUMNS):
     a = (k + 0.5) * TAU / COLUMNS

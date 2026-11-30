@@ -1,12 +1,12 @@
-import { engine, Entity, Transform, GltfContainer, Animator, ColliderLayer, Schemas } from '@dcl/sdk/ecs'
-import { syncEntity } from '@dcl/sdk/network'
+import { engine, Entity, Transform, GltfContainer, Animator, ColliderLayer } from '@dcl/sdk/ecs'
 import { Vector3, Quaternion } from '@dcl/sdk/math'
 import { FLOOR_TOP, CENTER } from './floor'
-import { buildSearchlight, updateSearchlight, spottedPlayers, setPursuing } from './searchlight'
-import { canPlace, moveModule, allModules, moduleWorldPose, routeCount, getModule, Module, MODEL_FLIP, R_DECK, cancelClimb, strandsNeighbour } from './modules'
-import { isLeader, SyncIds, myId, playerPosition } from './sync'
+import { buildSearchlight, updateSearchlight, spottedPlayers, setPursuing, setSearchlightOn } from './searchlight'
+import { wreckArm, restoreArm, Piece } from './wreck'
+import { canPlace, moveModule, allModules, moduleWorldPose, routeCount, getModule, Module, MODEL_FLIP, R_DECK, R_WALL, cancelClimb, strandsNeighbour } from './modules'
+import { isHeadless, isLeader, myId, playerPosition } from './sync'
 import { movePlayerTo } from '~system/RestrictedActions'
-import { BOSS, CLIMB, COLLISION, GRAB, PLATFORM_MOVES, SEARCH } from './config'
+import { AGGRO, BOSS, CLIMB, COLLISION, GRAB, PLATFORM_MOVES, SEARCH } from './config'
 import { sharedNow } from './clock'
 
 // ============================================================================================
@@ -46,6 +46,7 @@ type Rig = {
 }
 let rig: Rig
 export let boss: Entity // the base, kept for anything that needs "the boss"
+const pieces: Piece[] = [] // every model on the arm, for when it is blown apart (wreck.ts)
 
 // ------------------------------------------------------------------ assembling the rig
 function joint(parent: Entity | undefined, position: Vector3) {
@@ -84,20 +85,23 @@ function buildWeakSpots(wrist: Entity) {
       rotation: Quaternion.fromEulerDegrees(0, spot.yaw, 0),
       scale: Vector3.create(spot.size, spot.size, spot.size)
     })
-    GltfContainer.create(e, {
+    if (!isHeadless()) GltfContainer.create(e, {
       src: 'assets/models/weapons/weak_core.gltf',
       visibleMeshesCollisionMask: ColliderLayer.CL_POINTER,
       invisibleMeshesCollisionMask: ColliderLayer.CL_NONE
     })
     zones.set(e, 'weak')
+    pieces.push({ entity: e, src: 'assets/models/weapons/weak_core.gltf', kind: 'core' })
   }
 }
 
 function part(parent: Entity, file: string, solid: boolean) {
   const e = engine.addEntity()
   zones.set(e, file === 'boss_hand.gltf' ? 'hand' : 'arm')
+  pieces.push({ entity: e, src: PARTS + file, kind: file === 'boss_base.gltf' ? 'base' : 'part' })
   // parts are turned by MODEL_FLIP about the arm's own axis so their front faces the turret's +Z
   Transform.create(e, { parent, rotation: Quaternion.fromEulerDegrees(0, MODEL_FLIP, 0) })
+  if (isHeadless()) return e // the server works the joints but has nothing to show
   GltfContainer.create(e, {
     src: PARTS + file,
     // The visible meshes are what gets clicked and shot (pointer). What players bump into and
@@ -111,7 +115,7 @@ function part(parent: Entity, file: string, solid: boolean) {
 // The hand is solid like the rest of the arm, except while it is busy grabbing (see COLLISION).
 let handSolid = COLLISION.hand
 function setHandSolid(solid: boolean) {
-  if (solid === handSolid) return
+  if (solid === handSolid || isHeadless()) return
   handSolid = solid
   GltfContainer.getMutable(rig.hand).invisibleMeshesCollisionMask = solid ? ColliderLayer.CL_PHYSICS : ColliderLayer.CL_NONE
 }
@@ -133,22 +137,22 @@ export function spawnBoss() {
   part(tele3, 'boss_tele3.gltf', COLLISION.arm)
   const wrist = joint(tele3, Vector3.create(0, TELE_LEN, 0))
   const hand = part(wrist, 'boss_hand.gltf', COLLISION.hand)
+  rig = { base, turret, shoulder, elbow, tele: [tele1, tele2, tele3], wrist, hand }
+  boss = base
+  applyPose(restPose(0))
+  if (isHeadless()) return base // the server steps the arm itself (server.ts) and builds nothing to look at
   Animator.create(hand, {
     states: HAND_CLIPS.map((clip) => ({ clip, playing: clip === 'Idle', loop: clip === 'Idle', shouldReset: true }))
   })
-  rig = { base, turret, shoulder, elbow, tele: [tele1, tele2, tele3], wrist, hand }
   buildSearchlight(wrist)
   buildWeakSpots(wrist)
-  boss = base
-  applyPose(restPose(0))
-  setupBossSync()
-  setupHealthSync()
-  engine.addSystem(bossSystem)
+  engine.addSystem(bossStep)
   return base
 }
 
 /** Play one of the hand's finger clips. Idle loops; the others play once and hold. */
 export function playHandClip(clip: HandClip) {
+  if (isHeadless()) return
   Animator.stopAllAnimations(rig.hand, false)
   Animator.playSingleAnimation(rig.hand, clip, true)
   Animator.getClip(rig.hand, clip).loop = clip === 'Idle'
@@ -255,6 +259,9 @@ function lerpPose(a: ArmPose, b: ArmPose, t: number): ArmPose {
 //   player: the searchlight caught someone. The arm reaches for them (they can still run), closes its
 //           hand, lifts them out over the portal and lets go: they drop in and respawn at the gate.
 //   module: every so often while searching, it picks up a platform and puts it somewhere else.
+// Hurting it draws it: a player who has done enough damage lately is gone for before anyone the
+// light has merely seen, and it will drop a platform it was only reaching for to do so.
+// Separately from the arm, the wall rearranges itself all the time (see rearrange()).
 const SPOT_REACT = GRAB.spotReact // after a grab, how soon it can go for a player the light has spotted
 const MOVE_EVERY_MIN = PLATFORM_MOVES.everyMin // seconds of searching between platform moves (random in this range)
 const MOVE_EVERY_MAX = PLATFORM_MOVES.everyMax
@@ -328,16 +335,87 @@ function movable(m: Module) {
   return !m.fixed && !m.moving && m.level <= BOSS_MAX_LEVEL && !strandsNeighbour(m) && routeCount(m.id, MIN_ROUTES) >= MIN_ROUTES
 }
 
-function tryDestination(mod: Module, minShift: number): boolean {
+/** Somewhere else this module could go: a few bays round, up to three levels up or down. */
+function findDestination(mod: Module, minShift: number) {
   for (let tries = 0; tries < 30; tries++) {
     const shift = (minShift + Math.floor(Math.random() * (7 - minShift))) * (Math.random() < 0.5 ? -1 : 1)
     const level = mod.level + Math.floor(Math.random() * 7) - 3
     if (level > BOSS_MAX_LEVEL || !canPlace(mod.kind, mod.bay + shift, level, mod.id, mod.span)) continue
-    target = mod
-    dest = { bay: mod.bay + shift, level }
-    return true
+    return { bay: mod.bay + shift, level }
   }
-  return false
+  return undefined
+}
+
+function tryDestination(mod: Module, minShift: number): boolean {
+  const to = findDestination(mod, minShift)
+  if (!to) return false
+  target = mod
+  dest = to
+  return true
+}
+
+// ------------------------------------------------------------------ the wall rearranges itself
+// All the time, whatever the arm is doing, pieces of the wall pull out, travel and settle
+// somewhere else by themselves. They obey the same rules as the arm's moves: never a fixed
+// piece, never one whose going would strand a neighbour or leave fewer than CLIMB.minRoutes
+// climbs to the top. The server decides; the moves reach everyone through the wall message.
+let rearrangeIn = PLATFORM_MOVES.selfEveryMax
+
+function rearrange(dt: number) {
+  if (!PLATFORM_MOVES.selfEnabled) return
+  rearrangeIn -= dt
+  if (rearrangeIn > 0) return
+  rearrangeIn = PLATFORM_MOVES.selfEveryMin + Math.random() * (PLATFORM_MOVES.selfEveryMax - PLATFORM_MOVES.selfEveryMin)
+  const all = allModules()
+  if (all.filter((m) => m.moving).length >= PLATFORM_MOVES.selfMax) return // enough of it is in the air already
+  const wanted = mode === 'module' && phase !== 'idle' ? target : undefined // the piece the arm is going for is the arm's
+  const list = all.filter((m) => !m.fixed && !m.moving && m !== wanted && m.level <= BOSS_MAX_LEVEL)
+  for (let tries = 0; tries < 12 && list.length; tries++) {
+    const mod = list[Math.floor(Math.random() * list.length)]
+    if (!movable(mod)) continue
+    const to = findDestination(mod, 1)
+    if (to && moveModule(mod, to.bay, to.level, PLATFORM_MOVES.selfMoveTime)) return
+  }
+}
+
+// ------------------------------------------------------------------ aggro
+// Who has been hurting it. The server keeps a running total of each player's recent damage,
+// which fades with time. Past AGGRO.threshold a player is worth going for: the worst offender
+// first. Going for someone spends their total, so they have to hurt it again to draw it again.
+const threat = new Map<string, number>()
+
+function coolThreat(dt: number) {
+  for (const [id, v] of threat) {
+    const left = v - AGGRO.cooling * dt
+    if (left > 0) threat.set(id, left)
+    else threat.delete(id)
+  }
+}
+
+/** Is this player out in the arena, where the arm can get at them (not back in the starting lab)? */
+function inArena(id: string) {
+  const p = playerPosition(id)
+  return !!p && Math.hypot(p.x - CENTER, p.z - CENTER) <= R_WALL
+}
+
+/** Somebody has hurt it enough: go for them. */
+function pickAttacker(): boolean {
+  if (!AGGRO.enabled) return false
+  let worst = ''
+  let most = AGGRO.threshold
+  for (const [id, v] of threat) {
+    if (v < most || !inArena(id)) continue
+    worst = id
+    most = v
+  }
+  const p = worst ? playerPosition(worst) : undefined
+  if (!p) return false
+  threat.delete(worst)
+  mode = 'player'
+  victim = worst
+  lastSeen = Vector3.create(p.x, p.y, p.z)
+  target = undefined
+  return true
 }
 
 /** The searchlight has caught someone: go for them. */
@@ -366,25 +444,32 @@ function pickPlatformMove(): boolean {
 }
 
 // ------------------------------------------------------------------ health
-// One health pool for the whole arm, kept by the leader and synced to everyone. Players' scenes
-// work out their own hits and send the damage to the leader (weapons.ts). At zero the arm powers
+// One health pool for the whole arm, kept by the server and sent to everyone. Players' scenes
+// work out their own hits and send the damage to the server (weapons.ts). At zero the arm powers
 // down: it lets go of whatever it holds and hangs limp, and that wins the round. It stays down
 // until round.ts starts the next round. It only takes damage while a fight is on.
-const BossHealth = engine.defineComponent('boss-fight::BossHealth', { hp: Schemas.Number, max: Schemas.Number })
-let healthSync: Entity
+const health = { hp: BOSS.health, max: BOSS.health }
+let healthDirty = true
 let fighting = false // is a round's fight on? (round.ts says so, every frame)
-
-function setupHealthSync() {
-  healthSync = engine.addEntity()
-  BossHealth.create(healthSync, { hp: BOSS.health, max: BOSS.health })
-  syncEntity(healthSync, [BossHealth.componentId], SyncIds.Health)
-}
 
 /** The arm's health right now, and its full health for this round. */
 export function bossHealth() {
-  const h = healthSync === undefined ? null : BossHealth.getOrNull(healthSync)
-  const max = h && h.max > 0 ? h.max : BOSS.health
-  return { hp: h ? h.hp : max, max }
+  const max = health.max > 0 ? health.max : BOSS.health
+  return { hp: health.hp, max }
+}
+
+/** Server: has the health changed since this was last asked? */
+export function takeHealthDirty(): boolean {
+  const was = healthDirty
+  healthDirty = false
+  return was
+}
+
+/** Scene: the server's health message has arrived. */
+export function applyHealth(hp: number, max: number) {
+  if (!(max > 0) || !(hp >= 0)) return
+  health.hp = Math.min(hp, max)
+  health.max = max
 }
 
 /** Full health for a fight with this many players: more players, more of it. */
@@ -398,37 +483,58 @@ export function setBossFighting(on: boolean) {
   fighting = on
 }
 
-/** Leader only: the door is opening. Full health, sized for the players who are here. */
+/** Server only: the door is opening. Full health, sized for the players who are here. */
 export function startBossFight(players: number) {
   if (!isLeader()) return
-  const h = BossHealth.getMutable(healthSync)
-  h.max = healthFor(players)
-  h.hp = h.max
+  health.max = healthFor(players)
+  health.hp = health.max
+  healthDirty = true
 }
 
 /**
- * Leader only: this many more players have joined a fight already under way. The arm gains a
+ * Server only: this many more players have joined a fight already under way. The arm gains a
  * player's worth of health for each, on its total and on what it has left.
  */
 export function reinforceBoss(joined: number) {
   if (!isLeader() || phase === 'down' || !(joined > 0)) return
-  const h = BossHealth.getMutable(healthSync)
   const more = Math.floor(joined) * BOSS.healthPerExtraPlayer
-  h.max += more
-  h.hp += more
+  health.max += more
+  health.hp += more
+  healthDirty = true
 }
 
-/** Leader only: a new round. A beaten arm powers back up at full health. */
+/** Server only: a new round. A beaten arm powers back up at full health, and old grudges are forgotten. */
 export function reviveBoss() {
   if (!isLeader()) return
-  const h = BossHealth.getMutable(healthSync)
-  h.hp = h.max > 0 ? h.max : BOSS.health
+  health.hp = health.max > 0 ? health.max : BOSS.health
+  healthDirty = true
+  threat.clear()
   if (phase === 'down') go('return')
 }
 
 /** What the arm is doing right now (for the sounds). */
 export function bossPhase(): string {
   return phase
+}
+
+/** The player the arm is after right now, if any (their id). */
+export function bossVictim(): string {
+  return mode === 'player' && (phase === 'reach' || phase === 'grab' || phase === 'carry') ? victim : ''
+}
+
+/** Is the arm reaching for this player right now? (they can still get away) */
+/** While the hand is reaching for this player: seconds until it closes (0 once it has). Otherwise undefined. */
+export function grabCountdown(): number | undefined {
+  if (!isHuntingMe()) return undefined
+  return phase === 'reach' ? Math.max(0, REACH_TIME - phaseT) : 0
+}
+
+/** How long the hand takes to reach, from spotting someone to closing on them (seconds). */
+export const GRAB_REACH_TIME = GRAB.reachTime
+
+export function isHuntingMe(): boolean {
+  const me = myId()
+  return !!me && mode === 'player' && victim === me && (phase === 'reach' || phase === 'grab')
 }
 
 /** Has the arm been beaten (and not yet powered back up)? */
@@ -441,11 +547,17 @@ export function zoneDamage(zone: HitZone, damage: number) {
   return damage * (zone === 'weak' ? BOSS.weakDamage : zone === 'hand' ? BOSS.handDamage : BOSS.armDamage)
 }
 
-/** Leader only: take this much off the arm's health. Everyone else's call does nothing. */
-export function damageBoss(amount: number) {
+/**
+ * Server only: take this much off the arm's health. Everyone else's call does nothing.
+ * `by` is the player who did it. It draws the arm's attention to them, and it only counts from
+ * out in the arena: shots fired from the shelter of the starting lab do nothing.
+ */
+export function damageBoss(amount: number, by?: string) {
   if (!isLeader() || !fighting || phase === 'down' || !(amount > 0)) return
-  const h = BossHealth.getMutable(healthSync)
-  h.hp = Math.max(0, h.hp - amount)
+  if (by && playerPosition(by) && !inArena(by)) return // known to be in the lab (someone whose place is not known still counts)
+  health.hp = Math.max(0, health.hp - amount)
+  healthDirty = true
+  if (by) threat.set(by, (threat.get(by) ?? 0) + amount)
 }
 
 /** The limp pose it hangs in once beaten: forearm folded down, hand dangling open. */
@@ -454,36 +566,66 @@ function downPose(): ArmPose {
 }
 
 // ------------------------------------------------------------------ multiplayer sync of the boss
-// The leader (see sync.ts) makes every decision and publishes each phase change here; everyone
-// else's boss replays the same phases, so all players see the same reach, grab and carry. A caught
-// player's own scene moves them along with the hand (a scene can only move its own player).
-const BossState = engine.defineComponent('boss-fight::BossState', {
-  seq: Schemas.Int,
-  phase: Schemas.String,
-  mode: Schemas.String,
-  targetId: Schemas.Int,
-  victim: Schemas.String,
-  caughtX: Schemas.Number,
-  caughtY: Schemas.Number,
-  caughtZ: Schemas.Number,
-  destBay: Schemas.Int,
-  destLevel: Schemas.Int
-})
-let bossSync: Entity
+// The server makes every decision and sends each phase change to everyone (the boss message);
+// every scene's boss replays the same phases, so all players see the same reach, grab and carry.
+// A caught player's own scene moves them along with the hand (a scene can only move its own
+// player).
+type BossWire = {
+  /** When this server started: a restarted server counts from 1 again, and this tells the two apart. */
+  e: number
+  seq: number
+  phase: string
+  mode: string
+  targetId: number
+  victim: string
+  caught: [number, number, number]
+  dest: [number, number]
+}
+const EPOCH = Date.now()
+let wire: BossWire = { e: 0, seq: 0, phase: 'idle', mode: 'module', targetId: 0, victim: '', caught: [0, 0, 0], dest: [0, 0] }
 let bossSeq = 0
+let bossEpoch = 0
+let bossDirty = true
 
-function setupBossSync() {
-  bossSync = engine.addEntity()
-  BossState.create(bossSync, {
-    seq: 0, phase: 'idle', mode: 'module', targetId: 0, victim: '',
-    caughtX: 0, caughtY: 0, caughtZ: 0, destBay: 0, destLevel: 0
-  })
-  syncEntity(bossSync, [BossState.componentId], SyncIds.Boss)
+/** Server: what the arm is doing, as it goes out in the boss message. */
+export function bossWire(): string {
+  return JSON.stringify(wire)
+}
+
+/** Server: has the arm changed phase since this was last asked? */
+export function takeBossDirty(): boolean {
+  const was = bossDirty
+  bossDirty = false
+  return was
+}
+
+/** Scene: the server's boss message has arrived. */
+export function applyBossWire(json: string) {
+  try {
+    const w = JSON.parse(json) as BossWire
+    if (w && typeof w.seq === 'number' && typeof w.phase === 'string' && Array.isArray(w.caught) && Array.isArray(w.dest)) wire = w
+  } catch {
+    // a message this scene cannot read: keep what it had
+  }
 }
 
 const PHASE_CLIP: Partial<Record<Phase, HandClip>> = { idle: 'Idle', reach: 'Open', grab: 'Grab', release: 'Release', down: 'Release' }
 
+/** Hide everything from the turret up (it is in pieces), or put it back. The base stays either way. */
+function showArm(on: boolean) {
+  const s = on ? 1 : 0
+  Transform.getMutable(rig.turret).scale = Vector3.create(s, s, s)
+  setSearchlightOn(on)
+}
+
+let liveChange = true // false while a scene takes in its first word from the server (it has just arrived)
+
 function enter(next: Phase) {
+  const was = phase
+  if (!isHeadless()) {
+    if (next === 'down' && was !== 'down') wreckArm(pieces, { hide: () => showArm(false), show: () => showArm(true) }, liveChange)
+    else if (next !== 'down' && was === 'down') restoreArm()
+  }
   phase = next
   phaseT = 0
   from = current
@@ -497,35 +639,41 @@ function enter(next: Phase) {
   }
 }
 
-/** Leader only: change phase and tell everyone else. */
+/** Server only: change phase and tell everyone else. */
 function go(next: Phase) {
   enter(next)
-  const s = BossState.getMutable(bossSync)
-  bossSeq = s.seq + 1
-  s.seq = bossSeq
-  s.phase = next
-  s.mode = mode
-  s.targetId = target?.id ?? 0
-  s.victim = victim
-  s.caughtX = caughtAt.x
-  s.caughtY = caughtAt.y
-  s.caughtZ = caughtAt.z
-  s.destBay = dest.bay
-  s.destLevel = dest.level
+  bossSeq += 1
+  bossEpoch = EPOCH
+  wire = {
+    e: EPOCH,
+    seq: bossSeq,
+    phase: next,
+    mode,
+    targetId: target?.id ?? 0,
+    victim,
+    caught: [caughtAt.x, caughtAt.y, caughtAt.z],
+    dest: [dest.bay, dest.level]
+  }
+  bossDirty = true
 }
 
-/** Followers: pick up the leader's latest phase change. */
+const PHASES: Phase[] = ['idle', 'reach', 'grab', 'carry', 'release', 'return', 'down']
+
+/** Scenes: pick up the server's latest phase change. */
 function followLeader() {
-  const s = BossState.getOrNull(bossSync)
-  if (!s || s.seq === bossSeq) return
+  const s = wire
+  if (s.seq === bossSeq && s.e === bossEpoch) return
+  liveChange = bossEpoch !== 0 // the first word from the server describes what was already going on
   bossSeq = s.seq
+  bossEpoch = s.e
   mode = s.mode === 'player' ? 'player' : 'module'
   target = getModule(s.targetId)
   victim = s.victim
-  caughtAt = Vector3.create(s.caughtX, s.caughtY, s.caughtZ)
-  dest = { bay: s.destBay, level: s.destLevel }
+  caughtAt = Vector3.create(s.caught[0], s.caught[1], s.caught[2])
+  dest = { bay: s.dest[0], level: s.dest[1] }
   const known = mode === 'player' ? !!victim : !!target
-  enter(known || s.phase === 'idle' || s.phase === 'return' || s.phase === 'down' ? (s.phase as Phase) : 'return')
+  const next = PHASES.indexOf(s.phase as Phase) >= 0 ? (s.phase as Phase) : 'return'
+  enter(known || next === 'idle' || next === 'return' || next === 'down' ? next : 'return')
 }
 
 /** Is the boss holding this player right now? (Being carried must not count as reaching a checkpoint.) */
@@ -535,7 +683,7 @@ export function isCarryingMe(): boolean {
 
 /** If this player is the one being carried, keep them in the boss's hand. */
 function carryMe(dt: number) {
-  if (mode !== 'player' || phase !== 'carry' || victim !== myId()) return
+  if (isHeadless() || mode !== 'player' || phase !== 'carry' || victim !== myId()) return
   cancelClimb() // caught off a ladder: let go of it
   carryStep += dt
   if (carryStep < 0.05) return
@@ -544,13 +692,14 @@ function carryMe(dt: number) {
   movePlayerTo({ newRelativePosition: p }).catch(() => {})
 }
 
-function bossSystem(dt: number) {
+/** The arm, one step on. Scenes run this every frame; the server steps it itself (server.ts). */
+export function bossStep(dt: number) {
   clock += dt
   phaseT += dt
-  const leader = isLeader()
+  const leader = isLeader() // the server
   if (!leader) followLeader()
 
-  // ---- pose for the current phase (same for leader and followers)
+  // ---- pose for the current phase (the same on the server and in every scene)
   const playerMode = mode === 'player'
   switch (phase) {
     case 'idle':
@@ -582,18 +731,25 @@ function bossSystem(dt: number) {
   carryMe(dt)
   if (!leader) return
 
-  // ---- decisions: only the leader makes these
+  // ---- decisions: only the server makes these
+  rearrange(dt)
+  coolThreat(dt)
   if (phase !== 'down' && bossHealth().hp <= 0) {
     go('down') // beaten: whatever it was doing, it stops (a player in its hand is simply let go)
     return
   }
   switch (phase) {
     case 'idle':
-      // always searching: a caught player comes first, otherwise the odd platform move
-      if (fighting && phaseT > SPOT_REACT && pickSpotted()) go('reach') // between fights it searches but goes for nobody
+      // always searching: whoever is hurting it comes first, then anyone the light has caught, otherwise the odd platform move
+      if (fighting && phaseT > SPOT_REACT && (pickAttacker() || pickSpotted())) go('reach') // between fights it searches but goes for nobody
       else if (phaseT > nextMoveAt && pickPlatformMove()) go('reach')
       break
     case 'reach':
+      // reaching for a platform when somebody starts hurting it: it turns on them instead
+      if (!playerMode && fighting && pickAttacker()) {
+        go('reach')
+        break
+      }
       if (phaseT >= REACH_TIME) {
         if (playerMode) caughtAt = victimPosition() // the hand commits to where they are now
         go('grab')

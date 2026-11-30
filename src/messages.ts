@@ -1,0 +1,97 @@
+import { Schemas } from '@dcl/sdk/ecs'
+import { registerMessages } from '@dcl/sdk/network'
+
+/**
+ * The wire between every player's scene and the Multiplayer Server, built the same way as Pixel
+ * Golf's: messages only, no synced components.
+ *
+ * Its own module with no imports of ours, because both ends need it.
+ *
+ * Open-ended data (the arm's state, the wall's layout, who carries which gun) travels as JSON
+ * strings, so adding to it never changes a schema.
+ *
+ * ---------------------------------------------------------------------------
+ * THE ONE RULE (learned on Pixel Golf): never add a field to a message below once it has shipped.
+ * ---------------------------------------------------------------------------
+ * A Schemas.Map has no field tags: fields are read back in declaration order. A scene and a
+ * server on different builds, which happens for a while after every deploy, fail to decode each
+ * other's messages altogether. When something new needs sending, add a new message instead.
+ */
+export const MESSAGES = {
+  // -------------------------------------------------------------------------
+  // Scene -> server
+  // -------------------------------------------------------------------------
+
+  /** I have arrived (sent again until the server answers). The server replies with everything. */
+  hello: Schemas.Map({ version: Schemas.Int, name: Schemas.String }),
+
+  /** Where I am, a few times a second: for the searchlight, the grab and the player count. */
+  pos: Schemas.Map({ x: Schemas.Float, y: Schemas.Float, z: Schemas.Float }),
+
+  /** Damage my shots have done to the arm since my last report. */
+  dmg: Schemas.Map({ d: Schemas.Float }),
+
+  /** I fired gun k from a to b: pass it on so the others see and hear it. */
+  shot: Schemas.Map({
+    k: Schemas.Int,
+    ax: Schemas.Float,
+    ay: Schemas.Float,
+    az: Schemas.Float,
+    bx: Schemas.Float,
+    by: Schemas.Float,
+    bz: Schemas.Float
+  }),
+
+  /** The gun I am carrying (its number in the list of guns), or -1 for none. */
+  gun: Schemas.Map({ k: Schemas.Int }),
+
+  // -------------------------------------------------------------------------
+  // Server -> scene
+  // -------------------------------------------------------------------------
+
+  /**
+   * The round, sent on every change and once a second: it doubles as the shared clock and as the
+   * sign that the server is awake. phase: 0 countdown, 1 fight, 2 won, 3 lost, 4 escape. at: server milliseconds
+   * when the phase began (0: the countdown has not begun). took: seconds the last fight took.
+   */
+  round: Schemas.Map({
+    phase: Schemas.Int,
+    at: Schemas.Int64,
+    took: Schemas.Float,
+    round: Schemas.Int,
+    players: Schemas.Int,
+    now: Schemas.Int64
+  }),
+
+  /** The arm's health and its full health for this fight. */
+  health: Schemas.Map({ hp: Schemas.Float, max: Schemas.Float }),
+
+  /** What the arm is doing, as JSON (BossWire in boss.ts), sent on every change of phase. */
+  boss: Schemas.Map({ json: Schemas.String }),
+
+  /** The wall's layout and its latest moves, as JSON (WallWire in modules.ts), sent on every move. */
+  wall: Schemas.Map({ json: Schemas.String }),
+
+  /** Who carries which gun, as JSON ({ address: gun number }), sent when it changes. */
+  guns: Schemas.Map({ json: Schemas.String }),
+
+  /**
+   * Who has escaped aboard the dropship this round, as JSON ({ ids: [addresses], of: how
+   * many players there are }), sent when it changes. Empty outside the escape and its result.
+   */
+  out: Schemas.Map({ json: Schemas.String }),
+
+  /** Somebody fired (see shot). */
+  shotBy: Schemas.Map({
+    who: Schemas.String,
+    k: Schemas.Int,
+    ax: Schemas.Float,
+    ay: Schemas.Float,
+    az: Schemas.Float,
+    bx: Schemas.Float,
+    by: Schemas.Float,
+    bz: Schemas.Float
+  })
+}
+
+export const room = registerMessages(MESSAGES)

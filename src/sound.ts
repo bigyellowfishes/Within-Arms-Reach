@@ -19,10 +19,10 @@ import { SOUND } from './config'
 
 /** Every sound, and how many of it can be heard at once. */
 const VOICES = {
-  gun_pistol: 3, gun_rifle: 5, gun_scatter: 2, gun_launcher: 2, explosion: 3, beam_zap: 3,
+  gun_pistol: 3, gun_rifle: 5, gun_scatter: 2, gun_launcher: 2, explosion: 6, beam_zap: 3,
   hit: 4, hit_weak: 3, overheat: 1, pickup: 1, raise: 1, lower: 1, scope: 1,
   servo: 1, clamp: 1, power_down: 1, power_up: 1, beep: 2, door: 1, win: 1, portal: 1,
-  beam_loop: 1, alarm_loop: 1, lab_loop: 1
+  beam_loop: 1, alarm_loop: 1, lab_loop: 1, engine_loop: 1
 }
 export type SoundName = keyof typeof VOICES
 

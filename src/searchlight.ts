@@ -62,6 +62,14 @@ export function setPursuing(on: boolean) {
   pursuing = on
 }
 
+/** Off once the arm is destroyed, on again when it is rebuilt for a new round. */
+let lightOn = true
+export function setSearchlightOn(on: boolean) {
+  if (on === lightOn || !lamp) return
+  lightOn = on
+  LightSource.getMutable(lamp).active = on
+}
+
 /** Is the arm after somebody right now? (for the alarm) */
 export function isPursuing() {
   return pursuing
@@ -174,7 +182,6 @@ export function traceBeam(p: Vector3, d: Vector3) {
 
 /** Call every frame after the arm's joints are set. */
 export function updateSearchlight(dt: number, arm: ArmFrame) {
-  if (!lamp) return
   // the lamp is fixed to the hand: follow the arm's joint chain to find where it is and points
   const qT = Quaternion.fromEulerDegrees(0, arm.T, 0)
   const qS = Quaternion.multiply(qT, Quaternion.fromEulerDegrees(arm.S, 0, 0))
@@ -186,19 +193,26 @@ export function updateSearchlight(dt: number, arm: ArmFrame) {
   const lampPos = Vector3.add(wrist, Vector3.rotate(LAMP_OFFSET, qW))
   const dir = Vector3.rotate(Vector3.create(0, 1, 0), qW) // along the fingers
 
-  // where the light lands, and how big the pool is there
-  const { hit, normal, distance } = traceBeam(lampPos, dir)
-  const radius = Math.max(POOL_MIN, distance * Math.tan((CONE_DEG * Math.PI) / 180))
-  // the pool is a flat round quad facing out of the surface it lands on
-  const pt = Transform.getMutable(pool)
-  pt.position = Vector3.add(hit, Vector3.scale(normal, POOL_OFFSET))
-  pt.rotation = Quaternion.lookRotation(normal, slopeUp(normal, dir))
-  pt.scale = Vector3.create(radius * 2.6, radius * 2.6, 1) // always a round pool of light
+  // The lamp itself is only built where there is a screen. The server has none, but it still
+  // works out who the beam has caught: that is what the arm goes for.
+  if (lamp && !lightOn) {
+    Transform.getMutable(pool).scale = Vector3.Zero()
+    Transform.getMutable(beam).scale = Vector3.Zero()
+  } else if (lamp) {
+    // where the light lands, and how big the pool is there
+    const { hit, normal, distance } = traceBeam(lampPos, dir)
+    const radius = Math.max(POOL_MIN, distance * Math.tan((CONE_DEG * Math.PI) / 180))
+    // the pool is a flat round quad facing out of the surface it lands on
+    const pt = Transform.getMutable(pool)
+    pt.position = Vector3.add(hit, Vector3.scale(normal, POOL_OFFSET))
+    pt.rotation = Quaternion.lookRotation(normal, slopeUp(normal, dir))
+    pt.scale = Vector3.create(radius * 2.6, radius * 2.6, 1) // always a round pool of light
 
-  // the visible beam reaches exactly to the pool and widens to match it
-  const b = Transform.getMutable(beam)
-  b.position = Vector3.create(0, 0, 1 + distance / 2)
-  b.scale = Vector3.create(radius, distance, radius)
+    // the visible beam reaches exactly to the pool and widens to match it
+    const b = Transform.getMutable(beam)
+    b.position = Vector3.create(0, 0, 1 + distance / 2)
+    b.scale = Vector3.create(radius, distance, radius)
+  }
 
   // who's in the beam right now? hold someone there for SPOT_TIME and they're seen
   const cosCone = Math.cos((CONE_DEG * SPOT_CONE * Math.PI) / 180)
@@ -214,7 +228,7 @@ export function updateSearchlight(dt: number, arm: ArmFrame) {
   const red = alarmT > 0
   if (red !== alarm) {
     alarm = red
-    paint(alarm ? RED : WHITE)
+    if (lamp) paint(alarm ? RED : WHITE)
   }
 }
 

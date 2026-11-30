@@ -7,11 +7,12 @@
     "deploy": "sdk-commands deploy",
     "build": "sdk-commands build",
     "upgrade-sdk": "npm install --save-dev @dcl/sdk@latest",
-    "upgrade-sdk:next": "npm install --save-dev @dcl/sdk@next"
+    "upgrade-sdk:next": "npm install --save-dev @dcl/sdk@next",
+    "server-logs": "sdk-commands sdk-server-logs"
   },
   "devDependencies": {
-    "@dcl/js-runtime": "7.35.0",
-    "@dcl/sdk": "7.35.0"
+    "@dcl/js-runtime": "7.30.2-39796956377.commit-4223559",
+    "@dcl/sdk": "7.30.2-39796956377.commit-4223559"
   },
   "engines": {
     "node": ">=16.0.0",

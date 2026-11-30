@@ -5,13 +5,13 @@ import {
   TweenLoop, EasingFunction, Billboard, BillboardMode, MainCamera, VirtualCamera, PrimaryPointerInfo
 } from '@dcl/sdk/ecs'
 import { Vector3, Quaternion, Color3, Color4 } from '@dcl/sdk/math'
-import { MessageBus } from '@dcl/sdk/message-bus'
 import { isMobile } from '@dcl/sdk/platform'
 import { movePlayerTo } from '~system/RestrictedActions'
 import { CENTER } from './floor'
 import { levelY, isRing, R_WALL } from './modules'
 import { bossZone, damageBoss, zoneDamage, isBossDown, HitZone } from './boss'
 import { isLeader, myId, scenePlayers } from './sync'
+import { room } from './messages'
 import { WEAPONS, WEAPON_PICKUPS, WEAPON_HANDLING, WeaponKind, WeaponSpec } from './config'
 import { playSound, loopSound, varied, SoundName } from './sound'
 
@@ -54,11 +54,11 @@ import { playSound, loopSound, varied, SoundName } from './sound'
 // A shot is a ray from the middle of the screen. It hits the arm's visible meshes, and what it
 // struck (the arm, the hand, or one of the hand's glowing cores) decides how much damage gets
 // through (BOSS in config.ts). Each player's own scene works out their hits and sends the damage
-// to the leader's scene, which keeps the arm's health (boss.ts).
+// to the server, which keeps the arm's health (boss.ts). Shots and the gun in hand go to the
+// server too, which passes them on so everyone sees everyone else's.
 // ============================================================================================
 
 const KINDS: WeaponKind[] = ['pistol', 'rifle', 'scatter', 'launcher', 'beam']
-const bus = new MessageBus()
 
 // ------------------------------------------------------------------ gun models and their animations
 type Clip = 'idle' | 'fire' | 'raise'
@@ -207,8 +207,13 @@ function take(p: Pickup) {
 }
 
 // ------------------------------------------------------------------ carrying a gun
-/** A gun in an avatar's right hand. */
-type Carried = { kind: WeaponKind; holder: Entity; anim: Anim }
+/**
+ * A gun an avatar carries. This player's own is attached to their right hand (AvatarAttach). Other
+ * players' are not: attaching to another avatar silently does nothing unless the engine knows that
+ * avatar by exactly the id given, so those guns follow the avatar's position and facing instead,
+ * placed by this scene every frame (followSystem). `follow` is that player's address.
+ */
+type Carried = { kind: WeaponKind; holder: Entity; anim: Anim; follow?: string }
 
 function handModel(kind: WeaponKind, holder: Entity) {
   const [x, y, z] = WEAPON_HANDLING.holdOffset
@@ -225,7 +230,14 @@ function attachGun(kind: WeaponKind, avatarId?: string): Carried {
 function swapGun(c: Carried, kind: WeaponKind) {
   dropModel(c.anim)
   c.kind = kind
-  c.anim = handModel(kind, c.holder)
+  c.anim = c.follow ? gunModel(kind, { parent: c.holder }) : handModel(kind, c.holder)
+}
+
+/** Another player's gun: held at their right side, pointing the way they face. */
+function followGun(kind: WeaponKind, id: string): Carried {
+  const holder = engine.addEntity()
+  Transform.create(holder, { scale: Vector3.Zero() }) // hidden until their avatar is found
+  return { kind, holder, anim: gunModel(kind, { parent: holder }), follow: id }
 }
 
 let mine: Carried | undefined
@@ -268,8 +280,7 @@ export function dropWeapon() {
   takenFrom = undefined
   heat = 0
   locked = false
-  const id = myId()
-  if (id) bus.emit('bf-gun', { id, k: -1 }) // tell the others this hand is empty now
+  void room.send('gun', { k: -1 }) // tell the others this hand is empty now
 }
 
 // ------------------------------------------------------------------ shooting mode (raised) or lowered
@@ -307,6 +318,20 @@ function setRaised(on: boolean) {
 // ------------------------------------------------------------------ aiming down the sights
 let aiming = false
 let aimLatch = false // the on-screen AIM button: tapped on, tapped off
+
+/** The on-screen shooting-mode button was tapped (phones have no F key to press). */
+export function toggleShootingMode() {
+  if (!mine) return
+  setRaised(!raised)
+}
+
+// The on-screen FIRE button (phones): held down like the mouse button.
+let touchFire = false
+let touchFireDown = false
+export function setTouchFire(on: boolean) {
+  if (on && !touchFire) touchFireDown = true
+  touchFire = on
+}
 
 /** The on-screen AIM button was tapped (phones have no Shift to hold). */
 export function toggleAim() {
@@ -461,12 +486,29 @@ function showTheirGun(id: string, kind: WeaponKind) {
     if (have.kind !== kind) swapGun(have, kind)
     return
   }
-  // attach by the address exactly as the engine knows it
-  for (const [, who] of engine.getEntitiesWith(PlayerIdentityData)) {
-    if (who.address && who.address.toLowerCase() === id) {
-      theirs.set(id, attachGun(kind, who.address))
-      return
+  theirs.set(id, followGun(kind, id))
+  console.log('[GUNS] ' + id + ' carries the ' + WEAPONS[kind].name)
+}
+
+/** Every frame: each other player's gun to their right side, facing their way (hidden if they cannot be seen). */
+function followSystem() {
+  if (!theirs.size) return
+  const where = new Map<string, { position: Vector3; rotation: Quaternion }>()
+  for (const [entity, who] of engine.getEntitiesWith(PlayerIdentityData)) {
+    const t = Transform.getOrNull(entity)
+    if (who.address && t) where.set(who.address.toLowerCase(), { position: t.position, rotation: t.rotation })
+  }
+  const [x, y, z] = WEAPON_HANDLING.carryOffset
+  for (const [id, c] of theirs) {
+    const at = where.get(id)
+    const t = Transform.getMutable(c.holder)
+    if (!at) {
+      t.scale = Vector3.Zero()
+      continue
     }
+    t.position = Vector3.add(at.position, Vector3.rotate(Vector3.create(x, y, z), at.rotation))
+    t.rotation = at.rotation
+    t.scale = Vector3.One()
   }
 }
 
@@ -485,6 +527,18 @@ function forgetLeavers() {
     dropModel(c.anim)
     engine.removeEntity(c.holder)
     theirs.delete(id)
+  }
+}
+
+// Who carries which gun, as the server last said: address -> the gun's number in KINDS.
+let carried: Record<string, number> = {}
+
+/** Put the right gun in every other player's hand, and take away any they no longer carry. */
+function showGuns() {
+  for (const id of [...theirs.keys()]) if (!(KINDS[carried[id]] !== undefined)) hideTheirGun(id)
+  for (const id in carried) {
+    const kind = KINDS[carried[id]]
+    if (kind) showTheirGun(id, kind) // someone whose avatar this scene cannot see yet is tried again shortly
   }
 }
 
@@ -582,10 +636,9 @@ function effectsSystem(dt: number) {
   }
 }
 
-// ------------------------------------------------------------------ damage, sent to the leader
+// ------------------------------------------------------------------ damage, sent to the server
 let pending = 0
 let sendIn = 0
-const MAX_REPORT = 2500 // more than any gun can do between reports: anything bigger is ignored
 
 function reportDamage(amount: number) {
   if (amount > 0 && !isBossDown()) pending += amount
@@ -595,8 +648,8 @@ function damageSystem(dt: number) {
   sendIn -= dt
   if (sendIn > 0 || pending <= 0) return
   sendIn = 0.2
-  if (isLeader()) damageBoss(pending)
-  else bus.emit('bf-dmg', { d: Math.round(pending * 10) / 10 })
+  if (isLeader()) damageBoss(pending, myId())
+  else void room.send('dmg', { d: Math.round(pending * 10) / 10 }) // the server knows who it came from
   pending = 0
 }
 
@@ -604,11 +657,12 @@ function damageSystem(dt: number) {
 // What the HUD shows about the last hit
 let hitAge = 99
 let hitZone: HitZone = 'arm'
+let hitDamage = 0 // the damage of the hits landing now, added up while they keep coming (for the HUD's number)
 
 /** For the HUD: the gun in hand, whether it is raised and aimed, how hot it is, and how long ago a shot last landed on the arm. */
 export function weaponHud() {
   const spec = mine ? WEAPONS[mine.kind] : undefined
-  return { spec, heat, locked, hitAge, hitZone, raised, aiming, scoped: scoped !== undefined, ramp: spec?.mode === 'beam' ? beamBoost(spec) : 1 }
+  return { spec, heat, locked, hitAge, hitZone, hitDamage, raised, aiming, scoped: scoped !== undefined, ramp: spec?.mode === 'beam' ? beamBoost(spec) : 1 }
 }
 
 function beamBoost(spec: WeaponSpec) {
@@ -700,9 +754,11 @@ function landed(zone: HitZone | undefined, damage: number) {
     hitHeard = clock
     playSound(zone === 'weak' ? 'hit_weak' : 'hit', { pitch: varied(0.06) })
   }
+  const dealt = zoneDamage(zone, damage)
+  hitDamage = hitAge < 0.6 ? hitDamage + dealt : dealt
   hitAge = 0
   hitZone = zone
-  reportDamage(zoneDamage(zone, damage))
+  reportDamage(dealt)
 }
 
 // tell the others about a shot now and then, so they see it too (not every bolt of a burst)
@@ -711,7 +767,7 @@ function tell(kind: WeaponKind, a: Vector3, b: Vector3, every: number) {
   if (tellIn > 0) return
   tellIn = every
   const n = (v: number) => Math.round(v * 10) / 10
-  bus.emit('bf-shot', { k: KINDS.indexOf(kind), a: [n(a.x), n(a.y), n(a.z)], b: [n(b.x), n(b.y), n(b.z)] })
+  void room.send('shot', { k: KINDS.indexOf(kind), ax: n(a.x), ay: n(a.y), az: n(a.z), bx: n(b.x), by: n(b.y), bz: n(b.z) })
 }
 
 function fire(kind: WeaponKind, spec: WeaponSpec) {
@@ -756,13 +812,14 @@ function weaponSystem(dt: number) {
   hitAge += dt
   tellIn -= dt
   wait -= dt
-  // everyone hears who is carrying what, again every few seconds for people who have just arrived
+  // the server is told what this player carries, again every few seconds in case it missed it
+  // (or has only just woken up); and the other players' guns are put in their hands
   announceIn -= dt
   if (announceIn <= 0) {
     announceIn = 4
     forgetLeavers()
-    const id = myId()
-    if (mine && id) bus.emit('bf-gun', { id, k: KINDS.indexOf(mine.kind) })
+    showGuns()
+    if (mine) void room.send('gun', { k: KINDS.indexOf(mine.kind) })
   }
   loopSound('beam_loop', clock - beamHeard < 0.22) // the beam's buzz, for as long as it keeps firing
   if (!mine) return
@@ -778,8 +835,9 @@ function weaponSystem(dt: number) {
   aimFor = aiming ? aimFor + dt : 0
   setScoped(aiming && !!spec.scope && aimFor >= WEAPON_HANDLING.aimTime)
   if (scoped?.zoom) driveScope(scoped, spec, dt)
-  const held = inputSystem.isPressed(InputAction.IA_POINTER)
-  const clicked = inputSystem.isTriggered(InputAction.IA_POINTER, PointerEventType.PET_DOWN)
+  const held = inputSystem.isPressed(InputAction.IA_POINTER) || touchFire
+  const clicked = inputSystem.isTriggered(InputAction.IA_POINTER, PointerEventType.PET_DOWN) || touchFireDown
+  touchFireDown = false
   const wants = raised && (spec.mode === 'auto' || spec.mode === 'beam' ? held : clicked)
   if (locked && heat <= 0.35) locked = false
   if (wants && !locked && wait <= 0) {
@@ -802,32 +860,35 @@ function weaponSystem(dt: number) {
 export function setupWeapons() {
   buildPickups()
   for (const kind of KINDS) if (WEAPONS[kind].scope) scopeCam(kind) // made now, so the engine has them ready
-  // damage reports from the other players: only the leader's scene acts on them
-  bus.on('bf-dmg', (m: { d?: number }, sender) => {
-    if (sender === 'self' || typeof m?.d !== 'number' || !(m.d > 0) || m.d > MAX_REPORT) return
-    damageBoss(m.d)
-  })
-  // other players' shots, drawn so everyone sees the fight
-  bus.on('bf-shot', (m: { k?: number; a?: number[]; b?: number[] }, sender) => {
-    if (sender === 'self' || !m || !m.a || !m.b || m.a.length !== 3 || m.b.length !== 3) return
-    const kind = KINDS[m.k ?? -1]
-    if (!kind) return
+  // other players' shots, passed on by the server and drawn so everyone sees the fight
+  room.onMessage('shotBy', (m) => {
+    const who = String(m.who).toLowerCase()
+    const kind = KINDS[m.k]
+    if (!kind || who === myId()) return
     const spec = WEAPONS[kind]
-    const shooter = theirs.get(String(sender).toLowerCase())
+    const shooter = theirs.get(who)
     if (shooter && shooter.kind === kind) animateShot(shooter.anim, kind, 0.45) // their gun kicks and flashes in their hand
-    playSound(SHOT[kind], { at: Vector3.create(m.a[0], m.a[1], m.a[2]), pitch: varied() }) // and is heard, fainter the further off
-    const a = Vector3.create(m.a[0], m.a[1], m.a[2])
-    const b = Vector3.create(m.b[0], m.b[1], m.b[2])
+    const a = Vector3.create(m.ax, m.ay, m.az)
+    const b = Vector3.create(m.bx, m.by, m.bz)
+    playSound(SHOT[kind], { at: a, pitch: varied() }) // and is heard, fainter the further off
     if (spec.mode === 'rocket') rocket(a, b, spec.speed ?? 50, spec.color)
     else streak(a, b, spec.color, spec.mode === 'beam' ? WEAPON_HANDLING.beamWidth : WEAPON_HANDLING.tracerWidth, spec.mode === 'beam' ? 0.3 : WEAPON_HANDLING.tracerTime)
   })
-  bus.on('bf-gun', (m: { id?: string; k?: number }, sender) => {
-    if (sender === 'self' || !m || typeof m.id !== 'string') return
-    const kind = KINDS[m.k ?? -1]
-    if (kind) showTheirGun(m.id.toLowerCase(), kind)
-    else if (m.k === -1) hideTheirGun(m.id.toLowerCase()) // they have been disarmed for a new round
+  // who carries which gun, from the server
+  room.onMessage('guns', (m) => {
+    try {
+      const list = JSON.parse(m.json)
+      if (list && typeof list === 'object') {
+        if (JSON.stringify(list) !== JSON.stringify(carried)) console.log('[GUNS] from the server: ' + m.json)
+        carried = list
+      }
+    } catch {
+      return
+    }
+    showGuns()
   })
   engine.addSystem(animSystem)
+  engine.addSystem(followSystem)
   engine.addSystem(weaponSystem)
   engine.addSystem(cameraSystem)
   engine.addSystem(effectsSystem)

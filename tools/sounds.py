@@ -382,6 +382,18 @@ def lab_loop():
     return looped(mix(hum * 0.5, air, tick), 1.5)
 
 
+def engine_loop():
+    """The dropship's ducted fans at idle on the pad: a turbine whine over a deep rotor thrum and
+    rushing air. Loops; the scene raises its volume as the ship lifts off."""
+    seconds = 6.0 + 1.0
+    x = t(seconds)
+    thrum = sum(a * np.sin(2 * np.pi * f * x + p) for f, a, p in ((41.0, 1.0, 0.0), (82.0, 0.55, 0.7), (123.0, 0.3, 1.9)))
+    thrum *= 0.75 + 0.25 * np.sin(2 * np.pi * 9.0 * x) ** 2          # the blades chopping the air
+    whine = sum(a * np.sin(2 * np.pi * f * x * (1 + 0.002 * np.sin(2 * np.pi * 0.3 * x))) for f, a in ((1870.0, 0.16), (2805.0, 0.07), (3740.0, 0.035)))
+    air = lowpass(highpass(noise(seconds), 90), 2600) * 0.9
+    return looped(room(mix(thrum * 0.55, whine, air), 0.15, 0.8), 1.0)
+
+
 SOUNDS = {
     "gun_pistol": gun_pistol, "gun_rifle": gun_rifle, "gun_scatter": gun_scatter, "gun_launcher": gun_launcher,
     "explosion": explosion, "beam_loop": beam_loop, "beam_zap": beam_zap,
@@ -389,6 +401,7 @@ SOUNDS = {
     "raise": raise_gun, "lower": lower_gun, "scope": scope_in,
     "alarm_loop": alarm_loop, "servo": servo, "clamp": clamp, "power_down": power_down, "power_up": power_up,
     "beep": beep, "door": door, "win": win, "portal": portal, "lab_loop": lab_loop,
+    "engine_loop": engine_loop,
 }
 
 if __name__ == "__main__":

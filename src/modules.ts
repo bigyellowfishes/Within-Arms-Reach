@@ -1,5 +1,4 @@
 import {
-  Schemas,
   engine,
   Entity,
   Transform,
@@ -14,8 +13,7 @@ import {
 import { Vector3, Quaternion } from '@dcl/sdk/math'
 import { movePlayerTo, triggerSceneEmote, stopEmote } from '~system/RestrictedActions'
 import { CENTER } from './floor'
-import { syncEntity } from '@dcl/sdk/network'
-import { SyncIds } from './sync'
+import { isHeadless } from './sync'
 import { CLIMB, LADDER, LIFT } from './config'
 import { sharedNow } from './clock'
 
@@ -223,6 +221,7 @@ function release(mod: Module) {
 
 // ------------------------------------------------------------------ placing modules
 function gltf(entity: Entity, src: string) {
+  if (isHeadless()) return // the server keeps the wall's layout but has nothing to show
   GltfContainer.create(entity, {
     src,
     // The visible meshes are detail to look at. Every kit piece carries simple invisible
@@ -245,6 +244,8 @@ export function placeModule(kind: ModuleKind, bay: number, level: number, varian
   if (kind === 'stairs') gltf(entity, variant % 2 ? SRC.stairsB : SRC.stairsA)
   if (kind === 'ladder') {
     gltf(entity, variant % 2 ? SRC.ladderB : SRC.ladderA)
+  }
+  if (kind === 'ladder' && !isHeadless()) {
     // a box round the rungs to click on (the module's own collision is mostly deck)
     const a = ladderSide(mod) * (LADDER_OFF / LADDER_R)
     const box = engine.addEntity()
@@ -492,18 +493,48 @@ export function getModule(id: number) {
 
 // ------------------------------------------------------------------ multiplayer sync of the wall
 // The starting layout is built from a fixed seed, so it's identical for everyone, and module ids
-// match. After that, every move the leader makes is published here with the full layout:
-// followers animate the move; anyone who joined late (or missed one) snaps to the layout.
-const WallState = engine.defineComponent('boss-fight::WallState', {
-  seq: Schemas.Int,
-  cells: Schemas.Array(Schemas.Int), // id, bay, level for every module
-  moveId: Schemas.Int,
-  moveBay: Schemas.Int,
-  moveLevel: Schemas.Int,
-  moveDuration: Schemas.Number
-})
-let wallSync: Entity
+// match. After that, every move the server makes goes out in the wall message with the full
+// layout. Several pieces can be on the move at once (the wall rearranges itself while the arm
+// moves pieces too), and two moves can go out before a scene next looks, so the last few moves
+// are kept in a short list: scenes animate every one they have not seen yet. Anyone who joined
+// late, or has missed more moves than the list holds, snaps to the layout instead.
+type WallWire = {
+  /** When this server started: a restarted server counts from 1 again, and this tells the two apart. */
+  e: number
+  seq: number
+  cells: number[] // id, bay, level for every module
+  recent: number[] // the latest moves, oldest first: seq, id, bay (or DROP), level, milliseconds
+}
+const RECENT_MOVES = 8 // how many moves the list holds
+const MOVE_FIELDS = 5
+const EPOCH = Date.now()
+let wire: WallWire = { e: 0, seq: 0, cells: [], recent: [] }
 let wallSeq = 0
+let wallEpoch = 0
+let wallDirty = true
+
+/** Server: the wall as it goes out in the wall message. */
+export function wallWire(): string {
+  if (wire.e !== EPOCH) wire = { e: EPOCH, seq: wallSeq, cells: encodeCells(), recent: [] } // nothing has moved yet
+  return JSON.stringify(wire)
+}
+
+/** Server: has a piece of the wall been moved since this was last asked? */
+export function takeWallDirty(): boolean {
+  const was = wallDirty
+  wallDirty = false
+  return was
+}
+
+/** Scene: the server's wall message has arrived. */
+export function applyWallWire(json: string) {
+  try {
+    const w = JSON.parse(json) as WallWire
+    if (w && typeof w.seq === 'number' && Array.isArray(w.cells) && Array.isArray(w.recent)) wire = w
+  } catch {
+    // a message this scene cannot read: keep what it had
+  }
+}
 
 function encodeCells(skipId = 0) {
   const out: number[] = []
@@ -530,45 +561,50 @@ function applyCells(cells: readonly number[]) {
   for (const [m] of targets) claim(m)
 }
 
-function publishMove(mod: Module, duration: number) {
-  const s = WallState.getMutable(wallSync)
-  wallSeq = s.seq + 1
-  s.seq = wallSeq
-  s.cells = encodeCells()
-  s.moveId = mod.id
-  s.moveBay = mod.bay
-  s.moveLevel = mod.level
-  s.moveDuration = duration
+const DROP = -1 // bay value meaning "dropped into the portal"
+
+function publish(mod: Module, bay: number, level: number, duration: number, cells: number[]) {
+  wallSeq += 1
+  wallEpoch = EPOCH
+  const recent = wire.e === EPOCH ? wire.recent : []
+  wire = { e: EPOCH, seq: wallSeq, cells, recent: [...recent, wallSeq, mod.id, bay, level, Math.round(duration * 1000)].slice(-RECENT_MOVES * MOVE_FIELDS) }
+  wallDirty = true
 }
 
-const DROP = -1 // moveBay value meaning "dropped into the portal"
+function publishMove(mod: Module, duration: number) {
+  publish(mod, mod.bay, mod.level, duration, encodeCells())
+}
 
 function publishDrop(mod: Module, duration: number) {
-  const s = WallState.getMutable(wallSync)
-  wallSeq = s.seq + 1
-  s.seq = wallSeq
-  s.cells = encodeCells(mod.id) // the layout once it's gone
-  s.moveId = mod.id
-  s.moveBay = DROP
-  s.moveLevel = 0
-  s.moveDuration = duration
+  publish(mod, DROP, 0, duration, encodeCells(mod.id)) // the layout once it's gone
 }
 
-function wallSyncSystem() {
-  const s = WallState.getOrNull(wallSync)
-  if (!s || s.seq === wallSeq) return
-  const mod = modules.get(s.moveId)
-  if (s.seq === wallSeq + 1 && mod && s.moveBay === DROP) startDrop(mod, s.moveDuration)
-  else if (s.seq === wallSeq + 1 && mod) startMove(mod, s.moveBay, s.moveLevel, s.moveDuration)
-  else applyCells(s.cells) // joined late or missed a move: jump straight to the current layout
+/** Scenes: catch up with the wall as the server last sent it. */
+function followWall() {
+  const s = wire
+  if (s.e === 0 || (s.seq === wallSeq && s.e === wallEpoch)) return
+  // every move since the last one this scene saw, in order, if the list still holds them all
+  const steps: { mod: Module; bay: number; level: number; duration: number }[] = []
+  let whole = s.e === wallEpoch && s.seq > wallSeq
+  for (let q = wallSeq + 1; whole && q <= s.seq; q++) {
+    let found = false
+    for (let i = 0; i + MOVE_FIELDS <= s.recent.length; i += MOVE_FIELDS) {
+      const mod = s.recent[i] === q ? modules.get(s.recent[i + 1]) : undefined
+      if (!mod) continue
+      steps.push({ mod, bay: s.recent[i + 2], level: s.recent[i + 3], duration: s.recent[i + 4] / 1000 })
+      found = true
+      break
+    }
+    whole = found
+  }
+  if (whole) {
+    for (const step of steps) {
+      if (step.bay === DROP) startDrop(step.mod, step.duration)
+      else startMove(step.mod, step.bay, step.level, step.duration)
+    }
+  } else applyCells(s.cells) // joined late or missed too many moves: jump straight to the current layout
   wallSeq = s.seq
-}
-
-function setupWallSync() {
-  wallSync = engine.addEntity()
-  WallState.create(wallSync, { seq: 0, cells: encodeCells(), moveId: 0, moveBay: 0, moveLevel: 0, moveDuration: 0 })
-  syncEntity(wallSync, [WallState.componentId], SyncIds.Wall)
-  engine.addSystem(wallSyncSystem)
+  wallEpoch = s.e
 }
 
 // Dropping into the portal: the arm grips and shakes the module first (the players' chance to
@@ -617,7 +653,9 @@ export function isRemoved(mod: Module) {
   return !modules.has(mod.id)
 }
 
-function moveSystem(dt: number) {
+/** The wall, one step on: pieces on the move travel. Scenes run this every frame; the server steps it itself (server.ts). */
+export function wallStep(dt: number) {
+  if (!isHeadless()) followWall()
   for (const mod of modules.values()) {
     const m = mod.moving
     if (!m) continue
@@ -877,8 +915,8 @@ export const BUILD_STARTING_LAYOUT = CLIMB.buildStartingLayout
 export function buildModules() {
   buildRingCatwalks()
   if (BUILD_STARTING_LAYOUT) buildInitialLayout()
-  setupWallSync()
-  engine.addSystem(moveSystem)
+  if (isHeadless()) return // the server steps the wall itself, and nobody climbs or rides there
+  engine.addSystem(wallStep)
   engine.addSystem(ladderSystem)
   engine.addSystem(liftSystem)
   engine.addSystem(shuffleSystem)

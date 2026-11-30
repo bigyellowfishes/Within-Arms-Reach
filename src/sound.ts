@@ -27,7 +27,7 @@ const VOICES = {
   servo: 1, clamp: 1, power_down: 1, power_up: 1, beep: 2, door: 1, win: 1, portal: 1,
   beam_loop: 1, alarm_loop: 1, lab_loop: 1, engine_loop: 1, intro: 1, soundtrack: 1,
   arm_loop: 1, wall_loop: 1, shift: 1, lose: 1, extract: 1,
-  arm_reach: 2, arm_return: 1, arm_lift: 1, arm_haul: 1 // the arm's movements, tools/sounds_extra.py
+  arm_reach: 2, arm_return: 1, arm_lift: 1, arm_haul: 1, arm2_strike: 1 // the arm's movements, tools/arm_servos.py
 }
 export type SoundName = keyof typeof VOICES
 

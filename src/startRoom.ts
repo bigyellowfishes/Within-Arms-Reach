@@ -62,9 +62,20 @@ function model(file: string, lift = 0) {
 export function openStartDoor() {
   target = 1
 }
-/** Shut it again (between rounds). */
-export function closeStartDoor() {
+/** Shut it again (between rounds). now: at once, not sliding (a new round starts with it shut). */
+export function closeStartDoor(now = false) {
   target = 0
+  if (now) {
+    open = 0
+    placeLeaves()
+  }
+}
+
+function placeLeaves() {
+  const eased = open * open * (3 - 2 * open)
+  for (const leaf of leaves) {
+    Transform.getMutable(leaf.entity).position = Vector3.create(CENTER, 0, CENTER + leaf.side * LEAF_TRAVEL * eased)
+  }
 }
 
 function doorSystem(dt: number) {
@@ -76,10 +87,7 @@ function doorSystem(dt: number) {
   if (open === target) return
   const step = dt / START.openTime
   open = target > open ? Math.min(target, open + step) : Math.max(target, open - step)
-  const eased = open * open * (3 - 2 * open)
-  for (const leaf of leaves) {
-    Transform.getMutable(leaf.entity).position = Vector3.create(CENTER, 0, CENTER + leaf.side * LEAF_TRAVEL * eased)
-  }
+  placeLeaves()
 }
 
 // The room is closed in, so daylight does not reach it: two lamps under the ceiling light it.

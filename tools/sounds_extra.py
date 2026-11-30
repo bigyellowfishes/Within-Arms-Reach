@@ -275,7 +275,8 @@ EXTRA = {"arm_loop": arm_loop, "wall_loop": wall_loop, "shift": shift, "lose": l
 
 # Supplied recordings (assets/sounds/SOURCES.md) have since replaced all of these, so they are not
 # written any more; the recipes stay here in case one is wanted back.
-REPLACED = {"arm_loop", "wall_loop", "shift", "lose", "extract", "servo"}  # servo: the recipe the arm_* sounds are built from; Matt's own servo.ogg stays
+REPLACED = {"arm_loop", "wall_loop", "shift", "lose", "extract", "servo",
+            "arm_reach", "arm_return", "arm_lift", "arm_haul"}  # the arm_* now come from Matt's servo recordings (SOURCES.md)  # servo: the recipe the arm_* sounds are built from; Matt's own servo.ogg stays
 
 if __name__ == "__main__":
     for name, make in EXTRA.items():

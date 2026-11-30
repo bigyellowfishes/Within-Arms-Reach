@@ -22,8 +22,15 @@ levelled, made mono and compressed to OGG for the game.
 Synthesised by tools/sounds.py (no licence needed): gun_pistol, gun_rifle, gun_scatter,
 gun_launcher, hit.
 
-Synthesised by tools/sounds_extra.py (no licence needed): arm_reach, arm_return, arm_lift,
-arm_haul (one sound for each of the arm's moves).
+The arm's moves (arm_reach, arm_return, arm_lift, arm_haul, arm2_strike), made by
+tools/arm_servos.py from servo recordings Matt supplied on 30 Nov 2026, used as recorded: for each
+move the recording, or run of them back to back, closest to the move's length, trimmed of silence
+and sped up or slowed by about 1% at most so it lasts exactly as long as the move.
+  arm_reach    servo-whirl, servos-1 (1.5 s)
+  arm_return   small-servo-1, servo_dremel_10 (1 s)
+  arm_lift     small-servo-3, servo-switch-off (3 s)
+  arm_haul     small-servo-3, small-servo-202, small-servo-18, small-servo-1, servo-switch-off (6 s)
+  arm2_strike  small-servo-202 (1.4 s), then small-servo (the strike)
 
 Supplied by Matt Wood on 30 Nov 2026, replacing earlier versions: arm_loop, door, explosion,
 extract, hit_weak, lose, pickup, portal, servo, shift, wall_loop, win. (arm_loop and servo are no

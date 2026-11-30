@@ -68,11 +68,11 @@ function soundscapeSystem(dt: number) {
     else if (round.phase === 'won' && round.escaped) playSound('extract') // aboard: a rush of air into a rising chord
     else if (round.phase === 'won' || round.phase === 'lost') playSound('lose') // left behind, or contained: an impact and a falling drone
     else if (seenRound !== undefined) {
-      // a new round: the arm powers back up and the door shuts (and the escape music, longer
-      // than the results, stops)
+      // a new round: the arm powers back up and the door is slammed shut (and the escape music,
+      // longer than the results, stops)
       stopSound('extract')
       playSound('power_up')
-      playSound('door', { volume: 0.6 })
+      playSound('clamp', { volume: 0.8, pitch: 0.85 })
     }
     seenRound = round.phase
   }
@@ -80,12 +80,12 @@ function soundscapeSystem(dt: number) {
   // ---- the arm
   const arm = bossPhase()
   if (arm !== seenArm) {
-    // each move has its own sound, as long as the move, a little out of tune each time (its
-    // searching sways are silent)
-    if (arm === 'reach') playSound('arm_reach', { pitch: varied(0.05) })
+    // each move has its own sound, exactly as long as the move and following its speed, with a
+    // clunk as it stops (tools/arm_servos.py); its searching sways are silent
+    if (arm === 'reach') playSound('arm_reach', { pitch: varied(0.015) }) // (only a little: more would move its stop clunk off the stop)
     else if (arm === 'grab') playSound('clamp')
-    else if (arm === 'carry') playSound(grabbing() === 'player' ? 'arm_lift' : 'arm_haul', { pitch: varied(0.04) })
-    else if (arm === 'return') playSound('arm_return', { pitch: varied(0.05) })
+    else if (arm === 'carry') playSound(grabbing() === 'player' ? 'arm_lift' : 'arm_haul', { pitch: varied(0.015) })
+    else if (arm === 'return') playSound('arm_return', { pitch: varied(0.015) })
     else if (arm === 'down' && seenArm !== undefined) playSound('power_down')
     seenArm = arm
   }

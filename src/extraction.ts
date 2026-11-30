@@ -124,8 +124,12 @@ export function openExtractionDoor() {
   for (const e of lights) LightSource.getMutable(e).active = true
 }
 
-/** A new round: shut it again, and put the dropship back on the pad. */
-export function closeExtractionDoor() {
+/** A new round: shut it again, and put the dropship back on the pad. now: at once, not sliding. */
+export function closeExtractionDoor(now = false) {
+  if (now && open > 0) {
+    open = 0
+    for (const leaf of leaves) Transform.getMutable(leaf.entity).position = Vector3.create(CENTER, RISE, CENTER)
+  }
   if (target === 0) return
   target = 0
   for (const e of lights) LightSource.getMutable(e).active = false

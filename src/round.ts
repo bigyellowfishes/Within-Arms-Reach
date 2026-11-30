@@ -328,8 +328,10 @@ export function roundStep(dt: number) {
   seenPhase = s.phase
   seenRound = s.round
   if (s.phase === 'countdown') {
-    closeStartDoor()
-    closeExtractionDoor()
+    // a new round starts with both doors already shut (not sliding shut around the players as
+    // they are sent back into the lab)
+    closeStartDoor(true)
+    closeExtractionDoor(true)
     if (before !== undefined) sendHome() // a new round after one this player was here for (not: just arrived)
   } else openStartDoor() // fight, escape, won or lost: the way out of the lab stays open
   if (s.phase === 'escape' || s.phase === 'won') openExtractionDoor()

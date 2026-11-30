@@ -952,7 +952,7 @@ function secondHandPose(s: Second, dt: number): ArmPose | undefined {
   const stage = t < W ? 0 : t < W + K ? 1 : 2
   if (stage > a.heard) {
     if (stage === 0) {
-      playSound('arm_reach', { pitch: 1.12, volume: 0.6 }) // lighter than the first arm's
+      playSound('arm2_strike') // its swing round and its strike, timed to SECOND_HAND.windUp and .strike
       blendClip(s.hand, 'Open')
     } else if (stage === 1) {
       if (a.kind === 'grab') {
